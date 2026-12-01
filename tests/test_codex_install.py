@@ -154,7 +154,7 @@ for path, writable in zip(sys.argv[1:], (True, False), strict=True):
         sock = str(self.home / "herdr.sock")
         fake = FakeHerdr(sock)
         self.addCleanup(fake.server.close)
-        fake.pane(kind="codex", name="install-check")
+        pane = fake.pane(kind="codex", name="install-check")
         model = ThreadingHTTPServer(("127.0.0.1", 0), WhoamiModel)
         self.addCleanup(model.server_close)
         model.outputs = []
@@ -167,9 +167,20 @@ for path, writable in zip(sys.argv[1:], (True, False), strict=True):
             f'base_url="http://127.0.0.1:{model.server_port}/v1"\n' + permissions, encoding="utf-8")
         env.update(HERDR_SOCKET_PATH=sock, HERDR_ENV="1", HERDR_PANE_ID="w1:p1",
                    XDG_STATE_HOME=str(self.home / "state"), SHELL="/bin/sh")
-        result = subprocess.run([codex, "exec", "--skip-git-repo-check", "--ephemeral", "Run herdr.py whoami."],
-                                cwd=self.project, env=env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        # This test process stands in for the pane shell. The CLI and its
+        # descendants form a real foreground job, including the shell tool.
+        with fake.lock:
+            proc = subprocess.Popen([codex, "exec", "--skip-git-repo-check", "--ephemeral", "Run herdr.py whoami."],
+                                    cwd=self.project, env=env, process_group=0, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True)
+            pane.update(shell=os.getpid(), pgid=proc.pid)
+        try:
+            _, stderr = proc.communicate(timeout=60)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+        self.assertEqual(proc.returncode, 0, stderr)
         self.assertEqual(len(model.outputs), 1, model.outputs)
         who = json.loads(model.outputs[0].splitlines()[-1])
         self.assertEqual((who["name"], who["kind"], who["pane"]), ("install-check", "codex", "w1:p1"))

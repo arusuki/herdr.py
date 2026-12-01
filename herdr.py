@@ -192,6 +192,41 @@ def exists(pid, group=False):
     return True
 
 
+def process_info(pid):
+    if sys.platform.startswith("linux"):
+        # The parenthesized comm field may contain spaces or a closing parenthesis.
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[-1].split()
+        parent, group = fields[1:3]
+        executable = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+    else:
+        output = subprocess.check_output(["/bin/ps", "-ww", "-o", "ppid=,pgid=,comm=", "-p", str(pid)],
+                                         stderr=subprocess.DEVNULL, timeout=2)
+        parent, group, executable = os.fsdecode(output).strip().split(None, 2)
+    return int(parent), int(group), os.path.basename(executable)
+
+
+def caller_in_pane(pgid, shell, kind):
+    """Trace the caller to the pane shell through its reported foreground job."""
+    pid, seen, in_job = os.getpid(), set(), False
+    try:
+        while pid > 1 and pid not in seen:
+            if pid == shell:
+                return in_job or (kind is None and pgid == shell)
+            seen.add(pid)
+            pid, group, name = process_info(pid)
+            # A shared daemon can itself descend from the first pane's TUI.
+            # Crossing its separate group would attribute its clients to that TUI.
+            if name in ("codex", "codex-app-server") or name.startswith(("codex-aarch64-", "codex-x86_64-")):
+                if kind != "codex" or group != pgid:
+                    return False
+                in_job = True
+            elif kind != "codex" and group == pgid:
+                in_job = True
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass  # A hidden or incomplete process tree cannot establish identity.
+    return False
+
+
 def gone(pgid, shell):
     """Whether the process group certainly ended.
 
@@ -284,7 +319,7 @@ CREATE TABLE IF NOT EXISTS actors(
     id TEXT PRIMARY KEY, name TEXT, kind TEXT NOT NULL, terminal TEXT, pgid INTEGER,
     session TEXT, parent TEXT, profile TEXT, cwd TEXT,
     state TEXT NOT NULL, since REAL, created REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS codex_roots(actor TEXT PRIMARY KEY, session TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS codex_pane_roots(actor TEXT PRIMARY KEY, session TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS messages(
     seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, parent TEXT,
     sender TEXT NOT NULL, recipient TEXT NOT NULL, body TEXT NOT NULL,
@@ -347,8 +382,8 @@ class Store:
         return self.actor(fields["id"])
 
     def has_root(self, actor):
-        # Older mailboxes could store a subagent UUID in actors.session.
-        return self.one("SELECT 1 FROM codex_roots WHERE actor=? AND session=?", actor["id"], actor["session"]) is not None
+        # Earlier registrations did not verify which pane owned the shell tool.
+        return self.one("SELECT 1 FROM codex_pane_roots WHERE actor=? AND session=?", actor["id"], actor["session"]) is not None
 
     def add_message(self, sender, recipient, body, expects, parent=None, hops=0):
         id, now = "m" + secrets.token_hex(3), time.time()
@@ -530,7 +565,14 @@ class App:
             raise Fail("no_foreground", "herdr can't tell which process this pane runs")
         # A command in the pane's foreground is the user's, typed into its
         # shell. Agents run theirs in process groups of their own.
-        if agent is None or not agent.get("agent") or pgid == shell or pgid == os.getpgrp():
+        kind = agent and agent.get("agent")
+        codex_env = self.env.get("CODEX_SESSION_ID") or self.env.get("CODEX_THREAD_ID")
+        if pgid == shell or (pgid == os.getpgrp() and not (kind == "codex" and codex_env)):
+            kind = None
+        if (kind == "codex" or codex_env) and not caller_in_pane(pgid, shell, kind):
+            raise Fail("codex_pane_unverified", "cannot verify that this Codex shell tool belongs to the pane; "
+                       "start Codex in the pane with --no-daemon and run herdr.py whoami")
+        if not kind:
             return self.identify(pane, shell, shell, "shell", None, None)
         if not agent.get("name"):
             agent["name"] = self.name_pane(pane["pane_id"], agent["agent"])
@@ -556,7 +598,8 @@ class App:
             if not row and session:
                 # The same session, resumed in another process or terminal.
                 olds = s.all("SELECT * FROM actors WHERE session=? AND kind=? ORDER BY created DESC", session, kind)
-                row = next((r for r in olds if r["pgid"] is None or gone(r["pgid"], shell)), None)
+                row = next((r for r in olds if (r["pgid"] is None or gone(r["pgid"], shell))
+                            and (kind != "codex" or s.has_root(r))), None)
                 # A start in progress will find its own process.
                 if row and row["state"] == "starting" and row["since"] > time.time() - START_S:
                     row = None
@@ -572,7 +615,7 @@ class App:
                     fields["session"] = session
                 row = s.update(row["id"], **fields)
             if kind == "codex" and session and record_session:
-                s.run("INSERT OR REPLACE INTO codex_roots(actor,session) VALUES(?,?)", row["id"], session)
+                s.run("INSERT OR REPLACE INTO codex_pane_roots(actor,session) VALUES(?,?)", row["id"], session)
             return row
 
     def unseen(self, terminal, kind, name, session):
@@ -630,7 +673,7 @@ class App:
             return None, "not_running"
         if agent.get("launch_pending") and agent.get("agent") != "codex":
             return None, "blocked" if agent["agent_status"] == "blocked" else "starting"
-        if agent.get("agent") != actor["kind"]:
+        if agent.get("agent") not in (None, actor["kind"]):
             return None, "replaced"
         pgid, shell = self.herdr.foreground(agent["pane_id"])
         if not pgid or not shell:
@@ -645,6 +688,8 @@ class App:
             return None, "occupant_unknown"
         if pgid != actor["pgid"]:
             return None, "replaced" if gone(actor["pgid"], shell) else "suspended"
+        if agent.get("agent") is None:
+            return None, "occupant_unknown"
         if actor["kind"] == "codex":
             return agent, None if self.store.has_root(actor) else "root_unknown"
         return agent, not_ready(self.herdr, agent, self.config)
@@ -1041,7 +1086,10 @@ class App:
         if p is None:
             known = ", ".join(sorted(self.config["profile"]))
             raise Fail("no_such_profile", f"there is no profile {name}; there are: {known}", USAGE)
-        return p["kind"], list(p.get("args", []))
+        args = list(p.get("args", []))
+        if p["kind"] == "codex" and not args:
+            args.append("--no-daemon")
+        return p["kind"], args
 
     def cmd_spawn(self, args):
         if not NAME.fullmatch(args.name):
@@ -1403,7 +1451,7 @@ def main(argv=None, env=None):
     emit(out)
     sys.stdout.flush()
     # Deliver what couldn't be delivered before; there is no daemon for it.
-    if app and args.command in ("whoami", "name", "ls", "peek", "inbox", "show", "stop"):
+    if app and status == OK and args.command in ("whoami", "name", "ls", "peek", "inbox", "show", "stop"):
         with contextlib.suppress(Exception, KeyboardInterrupt):
             app.flush()
     if app:

@@ -120,7 +120,7 @@ class FakeHerdr:
         return {"shown": False}
 
     def agent_list(self):
-        return {"agents": [self.view(p) for p in self.panes.values() if p["agent"] or p["launch_pending"]]}
+        return {"agents": [self.view(p) for p in self.panes.values() if p["agent"] or p["name"] or p["launch_pending"]]}
 
     def agent_get(self, target):
         return {"agent": self.view(self.find(target))}
@@ -344,6 +344,21 @@ class Delivery(Case):
         self.flush()
         self.assertEqual(self.h.prompts, [])
         self.assertEqual(self.run_as(self.a, "show", out["id"])[0]["reason"], "replaced")
+
+    def test_temporarily_unrecognized_agent_keeps_its_message(self):
+        self.config('trust_input = ["gemini"]')
+        for kind in ("claude", "gemini"):
+            with self.subTest(kind=kind):
+                self.b.update(agent=kind, agent_status="blocked")
+                sent, _ = self.run_as(self.a, "send", "bob", "-m", kind)
+                self.b.update(agent=None, agent_status="idle")
+                self.flush()
+                held, _ = self.run_as(self.a, "show", sent["id"])
+                self.assertEqual((held["state"], held["reason"]), ("queued", "occupant_unknown"))
+                self.b["agent"] = kind
+                self.flush()
+                self.assertEqual(self.h.prompts[-1][1].splitlines()[2], kind)
+        self.assertEqual(len(self.h.prompts), 2)
 
     def test_suspended_agent_keeps_its_message(self):
         self.b["agent_status"] = "blocked"
@@ -893,8 +908,23 @@ class Codex(Case):
         super().setUp()
         self.root = str(uuid.uuid4())
         self.b["agent"] = "codex"
+        self.ancestry = self.enterContext(unittest.mock.patch("herdr.caller_in_pane", return_value=True))
         self.runner = self.enterContext(unittest.mock.patch("herdr.subprocess.run"))
         self.runner.return_value = subprocess.CompletedProcess([], 0, stderr="")
+
+    def test_unverified_caller_cannot_change_the_mailbox_or_flush_it(self):
+        self.run_as(self.b, "whoami", CODEX_SESSION_ID=self.root)
+        self.ancestry.return_value = False
+        env = self.env(self.b, CODEX_SESSION_ID=str(uuid.uuid4()))
+        with unittest.mock.patch.object(herdr.App, "flush") as flush, contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(herdr.main(["whoami"], env), 1)
+            self.assertIn("--no-daemon", json.loads(out.getvalue())["message"])
+            flush.assert_not_called()
+        self.assertEqual(self.run_as(self.b, "send", "alice", "-m", "ignored", **env)[0]["error"], "codex_pane_unverified")
+        app = herdr.App(env)
+        self.addCleanup(app.store.db.close)
+        self.assertEqual(app.target("bob")["session"], self.root)
+        self.assertEqual(app.store.all("SELECT id FROM messages"), [])
 
     def test_known_root_receives_without_inspecting_the_composer(self):
         self.run_as(self.b, "whoami", CODEX_SESSION_ID=self.root, CODEX_THREAD_ID=str(uuid.uuid4()))
@@ -931,9 +961,11 @@ class Codex(Case):
         app = herdr.App(self.env(self.a))
         self.addCleanup(app.store.db.close)
         bob = app.target("bob")
+        app.store.run("CREATE TABLE codex_roots(actor TEXT PRIMARY KEY, session TEXT NOT NULL)")
         sent, _ = self.run_as(self.a, "send", "bob", "-m", "pending")
         for legacy in (str(uuid.uuid4()), "/old/rollout.jsonl", "session-name"):
             app.store.update(bob["id"], session=legacy)
+            app.store.run("INSERT OR REPLACE INTO codex_roots VALUES(?,?)", bob["id"], legacy)
             self.flush()
             self.assertEqual(app.store.message(sent["id"])["reason"], "root_unknown")
         self.runner.assert_not_called()
@@ -957,6 +989,26 @@ class Codex(Case):
                          ["before resume", "after resume"])
         inbox, _ = self.run_as(new, "inbox", CODEX_SESSION_ID=self.root)
         self.assertEqual([m["id"] for m in inbox["messages"]], [old["id"], later["id"]])
+
+    def test_unverified_old_session_cannot_reconnect_another_panes_mailbox(self):
+        app = herdr.App(self.env(self.a))
+        self.addCleanup(app.store.db.close)
+        bob = app.target("bob")
+        app.store.update(bob["id"], session=self.root)
+        sent, _ = self.run_as(self.a, "send", "bob", "-m", "for bob")
+        del self.h.panes[self.b["pane_id"]]
+        other = self.h.pane(kind="codex", name="other")
+        self.run_as(other, "whoami", CODEX_SESSION_ID=self.root)
+        self.flush()
+        self.assertNotEqual(app.target("other")["id"], bob["id"])
+        self.assertEqual(app.store.message(sent["id"])["state"], "queued")
+        self.runner.assert_not_called()
+
+    def test_kind_only_codex_profile_launches_embedded(self):
+        self.config('[profile.codex]\nkind = "codex"')
+        out, status = self.run_as(self.a, "spawn", "kid", "--profile", "codex")
+        self.assertEqual((out["state"], status), ("ready", 0))
+        self.assertEqual([p["args"] for m, p in self.h.calls if m == "agent.start"], [["--no-daemon"]])
 
     def test_report_cannot_redirect_a_registered_root_or_claim_a_live_copy(self):
         self.run_as(self.b, "whoami", CODEX_SESSION_ID=self.root)
@@ -1125,6 +1177,28 @@ class Waiters(Case):
         self.b["agent_status"] = "working"
         out, _ = self.run_as(self.a, "ask", "bob", "-m", "q", "--timeout", "0")
         self.assertEqual(out["recipient_status"], "working")
+
+
+class ProcessTree(unittest.TestCase):
+    def test_ancestry_requires_the_foreground_job_and_its_pane_shell(self):
+        tool = (20, 30, "bash")
+        tui = (10, 20, "codex")
+        with unittest.mock.patch("herdr.os.getpid", return_value=30):
+            for chain, expected in (([tool, tui], True), ([tool, (1, 20, "codex")], False),
+                                    ([(25, 30, "bash"), (20, 25, "codex"), tui], False),
+                                    ([tool, (10, 20, "bash")], False), ([tool, PermissionError()], False)):
+                with self.subTest(chain=chain), unittest.mock.patch("herdr.process_info", side_effect=chain):
+                    self.assertEqual(herdr.caller_in_pane(20, 10, "codex"), expected)
+
+    def test_inherited_codex_environment_can_belong_to_a_real_shell_or_other_agent(self):
+        with unittest.mock.patch("herdr.os.getpid", return_value=30):
+            for kind, pgid, chain, expected in (
+                (None, 10, [(10, 30, "python")], True),
+                ("claude", 20, [(20, 30, "python"), (10, 20, "claude")], True),
+                (None, 10, [(20, 30, "python"), (10, 20, "codex")], False),
+            ):
+                with self.subTest(kind=kind, chain=chain), unittest.mock.patch("herdr.process_info", side_effect=chain):
+                    self.assertEqual(herdr.caller_in_pane(pgid, 10, kind), expected)
 
 
 class Box(unittest.TestCase):

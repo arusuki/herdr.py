@@ -98,11 +98,19 @@ The built-in `codex` profile supplies the messaging protocol through
 `-c developer_instructions=…`. This also keeps the Codex shell tools in the
 pane's environment so they can identify their herdr mailbox. For a manually
 started pane, put the protocol above in the project's `AGENTS.md` and start
-`codex --no-daemon` (or `codex --no-daemon resume ID`). With a shared daemon
-started outside herdr, shell tools can report `not_in_herdr`. Senders and
-receivers must use the same local Codex home. To keep your own
+`codex --no-daemon` (or `codex --no-daemon resume ID`). A shared daemon can
+inherit the pane ID of the first Codex that starts it. herdr.py checks the
+shell tool's parent processes against the pane's foreground job and shell
+before using its identity. An unrelated or hidden process tree (for example,
+in a separate PID namespace) gives `codex_pane_unverified`. The foreground
+job must contain the Codex process that runs the tool. A daemon started
+outside herdr can give `not_in_herdr`. Use an embedded session in the pane
+and run `herdr.py whoami` with the pane's parent processes visible.
+Senders and receivers must use the same local Codex home. To keep your own
 `developer_instructions` when spawning, use the project protocol and set
-`kind = "codex"` and `args = ["--no-daemon"]` in your herdr profile.
+`kind = "codex"` in your herdr profile. A Codex profile with no arguments
+defaults to `--no-daemon`. Include that flag when supplying your own launch
+arguments for an embedded session.
 
 With `workspace-write`, both macOS and Linux can deny writes to the mailbox
 outside the workspace and connections to herdr's Unix socket. The supplied
@@ -117,6 +125,7 @@ needs shell quoting. This keeps the command itself a literal match for the rule.
 ### Codex delivery
 
 herdr.py submits each envelope with `codex queue --thread ROOT_UUID --message TEXT`.
+Other local users who can inspect process arguments can read the envelope while the CLI runs.
 Codex starts a new turn when the root is available. You can keep editing a draft,
 viewing a subagent or answering an approval in the TUI. An embedded session may
 take about ten seconds to pick up a queued message.
@@ -125,8 +134,11 @@ take about ten seconds to pick up a queued message.
 `herdr.py whoami`. That command records `CODEX_SESSION_ID` and releases the
 first task. For a manually started pane, a session spawned without a task, or
 an older mailbox, have Codex run `herdr.py whoami` once. Until then messages
-stay in herdr's mailbox with reason `root_unknown`. After switching root
-conversations in the same pane, run it again to select the new destination.
+stay in herdr's mailbox with reason `root_unknown`. After `/new` or another
+root switch, messages still go to the previously registered thread until
+the new root runs `herdr.py whoami`. If the previous thread has unloaded,
+Codex can accept messages for it and leave them pending there. herdr reports
+those messages as `submitted`.
 
 For a manual resume, herdr's trusted Codex SessionStart hook can reconnect an
 already registered root to its mailbox. Install it with
