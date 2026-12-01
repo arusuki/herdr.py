@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -I
 """Message, wait for, and start other coding agents in this herdr session.
 
 Every command prints one line of JSON. Exit status: 0 done, 1 error, 2 usage,
@@ -64,7 +64,10 @@ DEFAULT_CONFIG = {
         },
         "codex": {
             "kind": "codex",
-            "args": ["-c", "developer_instructions=" + json.dumps(PROTOCOL)],
+            "args": ["-c", "developer_instructions=" + json.dumps(
+                PROTOCOL + " For multiline messages or text with shell punctuation, write the body "
+                "to a file in the workspace and use herdr.py reply ID -f FILE (or send/ask -f FILE)."
+            )],
         },
     },
 }  # fmt: skip
@@ -72,7 +75,7 @@ DEFAULT_CONFIG = {
 # The variable in which each harness tells its commands which session it is.
 SESSION_ENV = {
     "claude": "CLAUDE_CODE_SESSION_ID",
-    "codex": "CODEX_THREAD_ID",
+    "codex": "CODEX_SESSION_ID",
     "agy": "ANTIGRAVITY_CONVERSATION_ID",
 }
 
@@ -108,7 +111,7 @@ def socket_path(env):
 
 
 def sandbox_hint(env, error):
-    if not (env.get("CODEX_SANDBOX") or env.get("CODEX_THREAD_ID")):
+    if not (env.get("CODEX_SANDBOX") or env.get("CODEX_SESSION_ID") or env.get("CODEX_THREAD_ID")):
         return ""
     denied = isinstance(error, PermissionError) or getattr(error, "errno", None) == errno.EROFS
     sqlite_code = getattr(error, "sqlite_errorcode", 0) & 0xff
@@ -201,24 +204,35 @@ def gone(pgid, shell):
 SGR = re.compile(r"\x1b\[([0-9;:]*)m|\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?")
 
 
+BOLD, DIM, REVERSE = 1, 2, 4
+
+
 def styled(line):
-    """The line's characters, each with whether it is dim."""
-    out, dim, at = [], False, 0
+    """Visible characters with the SGR attributes used to identify a composer."""
+    out, style, at = [], 0, 0
     for m in SGR.finditer(line):
-        out += [(c, dim) for c in line[at : m.start()]]
+        out += [(c, style) for c in line[at : m.start()]]
         at = m.end()
         codes = (m.group(1) or "0").split(";") if m.group(0).endswith("m") else []
         i = 0
         while i < len(codes):
-            if codes[i] in ("38", "48") and i + 1 < len(codes):
+            if codes[i] in ("38", "48", "58") and i + 1 < len(codes):
                 i += 5 if codes[i + 1] == "2" else 3  # a color's own numbers
                 continue
-            if codes[i] == "2":
-                dim = True
-            elif codes[i] in ("", "0", "22"):
-                dim = False
+            if codes[i] in ("", "0"):
+                style = 0
+            elif codes[i] == "1":
+                style |= BOLD
+            elif codes[i] == "2":
+                style |= DIM
+            elif codes[i] == "7":
+                style |= REVERSE
+            elif codes[i] == "22":
+                style &= ~(BOLD | DIM)
+            elif codes[i] == "27":
+                style &= ~REVERSE
             i += 1
-    return out + [(c, dim) for c in line[at:]]
+    return out + [(c, style) for c in line[at:]]
 
 
 def claude_box_problem(screen):
@@ -241,37 +255,64 @@ def claude_box_problem(screen):
         return "shell_mode"
     if box[0][0] != "❯":
         return "input_box_not_found"
-    return "draft" if any(not dim for _, dim in box[1:]) else None
+    return "draft" if any(not style & DIM for _, style in box[1:]) else None
 
 
-CODEX_FOOTER = re.compile(r"  ← +for agents(?: · \? +for shortcuts)?(?: +⚠ \d+ warnings? · f2 +to view)?")
+# The left navigation hints only appear on an empty, focused composer.
+# Match passive indicators individually so that an unfamiliar action stays queued.
+CODEX_NAV = re.compile(r"  (?:← +for agents(?: · \? +for shortcuts)?|\? +for shortcuts)")
+CODEX_INDICATOR = re.compile(
+    r"Plan mode(?: \((?:shift\+tab|⇧tab) to cycle\))?|(?:100|[1-9]?\d)% context left|IDE(?: context)?"
+    r"|[\w-]+ \[[\w-]+\]|Vim: Insert|⚠ \d+ warnings?(?: · f2 +to view)?"
+    r"|(?:Pursuing goal|Goal achieved|Goal unmet)(?: \([^()]+\))?"
+    r"|Goal abandoned|Goal (?:paused|stalled|hit usage limits) \(/goal resume\)"
+)
+CODEX_ACTIVITY = re.compile(r"^\s*[•◦⠁-⣿] .+\([^()]*[•·] esc to interrupt\)\s*$")
+
+
+def codex_footer(line):
+    nav = CODEX_NAV.match(line)
+    if not nav:
+        return False
+    rest = line[nav.end():]
+    if not rest:
+        return True
+    # Left and right use padding, labels on the same side use a middle dot.
+    if not rest.startswith(" "):
+        return False
+    rest = rest.strip().removeprefix("· ")
+    return all(CODEX_INDICATOR.fullmatch(label) for label in re.split(r" · (?!f2 +to view)", rest))
 
 
 def codex_box_problem(screen):
-    """Recognize the live composer in herdr's visible ANSI snapshot of Codex.
-
-    The transcript dims its prompt marker and menus reverse theirs. In the
-    composer a bare marker can be a whitespace-only or multiline draft.
-    """
+    """Why this visible Codex composer cannot receive a new turn."""
     lines = screen.splitlines()
+    plain = [SGR.sub("", line).rstrip() for line in lines]
     for i in reversed(range(len(lines))):
-        marker = re.match(r"\x1b\[0m\x1b\[1m([›!])", lines[i])
-        if not marker:
+        if not plain[i].startswith(("›", "»", "!")):
             continue
-        if marker[1] == "!":
-            return "shell_mode"
-        cells = [(c, dim) for c, dim in styled(lines[i])[1:] if not c.isspace()]
-        if not cells or not all(dim for _, dim in cells):
-            return "draft"
-        if SGR.sub("", lines[i]).rstrip() != "› Ask Codex to do anything":
+        row = styled(lines[i])
+        marker, style = row[0]
+        if style != BOLD:  # transcripts are dim and menu selections are reversed
+            continue
+        # Color themes can highlight the numbered selection using a background
+        # instead of reverse video.
+        if re.match(r"› \d+\. ", plain[i]):
             return "input_box_not_found"
-        # An empty composer has a spacer, an optional (possibly wrapped)
-        # status line and the keyboard hints at the bottom of the pane.
-        below = [SGR.sub("", line).rstrip() for line in lines[i + 1:]]
-        if (len(below) >= 2 and not below[0] and CODEX_FOOTER.fullmatch(below[-1])
-                and all(re.fullmatch(r"  \S.*", row) for row in below[1:-1])):
-            return None
-        break
+        if marker == "!":
+            return "shell_mode"
+        content = [style for c, style in row[1:] if not c.isspace()]
+        if not content or any(not style & DIM or style & REVERSE for style in content):
+            return "draft"
+        if plain[i][1:] != " Ask Codex to do anything":
+            break
+        below = plain[i + 1:]
+        if (len(below) < 2 or below[0] or not codex_footer(below[-1])
+                or not all(re.fullmatch(r"  \S.*", row) for row in below[1:-1])):
+            break
+        if any(CODEX_ACTIVITY.fullmatch(line) for line in plain[:i]):
+            return "working"
+        return None
     return "input_box_not_found"
 
 
@@ -627,7 +668,8 @@ class App:
         behind = not any(a["pgid"] == pgid for a in known) and any(not gone(a["pgid"], shell) for a in known)
         if pgid == shell or behind:
             raise Fail("agent_suspended", f"{name} isn't in its pane's foreground", UNREACHABLE)
-        session = reported_session(agent)
+        # Only a command from Codex knows which root owns the running thread.
+        session = None if agent["agent"] == "codex" else reported_session(agent)
         return self.identify(agent, pgid, shell, agent["agent"], agent.get("name"), session)
 
     def label(self, id):

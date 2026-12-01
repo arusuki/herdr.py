@@ -2,7 +2,7 @@
 
 ## Codex support
 
-Verified on macOS with Codex CLI 0.172.0, herdr 0.9.5 and its bundled Codex
+Verified on macOS and Ubuntu 22.04 with Codex CLI 0.172.0, herdr 0.9.5 and its bundled Codex
 manifest 2026.10.11.1. The tests used separate herdr socket, configuration and
 state paths. An authenticated Codex session answered a real `herdr.py ask`
 with `herdr.py reply`. A local test model endpoint made the timing of working
@@ -12,7 +12,7 @@ turns and approval requests reproducible in the same CLI.
   composers, a narrow split, drafts, shell mode and dialogs. Whitespace-only
   drafts lose the dim placeholder. A transcript prompt and a menu selection
   have different styling from the live composer. Unknown layouts stay queued.
-  [Screen fixtures](tests/fixtures/codex-0.172.0.json)
+  [Monochrome screens](tests/fixtures/codex-0.172.0.json), [dark terminal](tests/fixtures/codex-0.172.0-dark.json), [light terminal](tests/fixtures/codex-0.172.0-light.json)
 - [x] **Check shell mode.** Pasting a harmless `printf` probe through
   `agent.prompt` at the `!` marker executed it and displayed its output.
 - [x] **Profile.** The built-in `codex` profile supplies the messaging protocol.
@@ -25,7 +25,9 @@ turns and approval requests reproducible in the same CLI.
   and its process group. An inconclusive probe keeps the actor alive.
 - [x] **Resume.** A spawned Codex recorded its own thread ID through `whoami`.
   After `stop`, `resume` reopened that thread in a new pane. A session without a
-  recorded ID gets no resume hint.
+  recorded ID gets no resume hint. On Linux a real subagent reported the same
+  root ID as the parent. After `/new` and `/fork`, `whoami` recorded the new
+  roots. Reopening the original thread through the agent picker restored its ID.
 - [x] **Identity and readiness.** The shell tool identified itself as the
   spawned Codex and reported its parent. The manifest proved idle and detected
   trust, update and command approval dialogs. An initial task in a fresh
@@ -40,5 +42,15 @@ turns and approval requests reproducible in the same CLI.
   Sending to the suspended agent was refused. Bringing it back restored the
   foreground process group.
 
-Live sandbox checks covered macOS. Linux sandbox behavior has unit coverage
-for hidden processes and permission errors and still needs a live check.
+On Linux the default mailbox outside the workspace was read-only. Granting
+write access to just the mailbox exposed the socket denial (EPERM).
+With network access enabled, the mailbox still needed write access, and
+`gone()` returned false for the hidden pane processes. With the messaging rules,
+`whoami`, `send`, `ask` and `reply -f FILE` succeeded. A redirected `show`
+left the protected test file untouched.
+[Linux commands and raw output](https://github.com/arusuki/herdr.py/actions/runs/46606092162/job/142499113529)
+
+With an immediately responding local model endpoint, 11 of 12 Linux sends and
+16 of 20 macOS sends returned `uncertain` with `agent_prompt_stalled`. All 16
+macOS messages marked uncertain appeared in the model input. The mailbox keeps
+these messages from being submitted twice.
