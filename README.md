@@ -199,8 +199,10 @@ python3 -m unittest discover tests      # against a fake herdr
 ```
 
 With Codex CLI 0.172.0 installed, include the real workspace sandbox and shell
-tool in the install regression. It uses a disposable home, the shipped rules,
-a local model fixture and a test mailbox. Run on either Linux or macOS.
+tool in the install regression. The shell tool checks that it cannot create a
+marker outside the checkout or open the installed copy for writing. It then
+empties the disposable checkout's script and runs `herdr.py whoami` through the
+shipped rules against a test mailbox. Run on either Linux or macOS.
 
 ```sh
 HERDR_TEST_CODEX=codex python3 -m unittest discover -s tests -p test_codex_install.py
