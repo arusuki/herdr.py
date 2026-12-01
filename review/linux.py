@@ -27,21 +27,23 @@ def fresh(name, opts=()):
     cli('agent','start',name,'--kind','codex','--pane',p,'--','--no-daemon',*opts)
     until(lambda:'Ask Codex to do anything' in screen(p))
     return p
-def tool_result(start,cmd):
+def ready(p):
+    return until(lambda:call('agent.get',target=p)['agent']['agent_status'] in ('idle','done')
+                 and 'esc to interrupt' not in screen(p) and 'Ask Codex to do anything' in screen(p),30)
+def ticket_result(ticket):
+    path=root/ticket
+    if not path.exists():return None
+    cid=path.read_text()
     for req in sorted(root.glob('*.req'),key=lambda x:x.stat().st_mtime,reverse=True):
-        if req.stat().st_mtime < start:break
-        inputs=json.loads(req.read_text())['input']
-        calls={x.get('call_id') for x in inputs if x.get('type')=='function_call' and json.loads(x['arguments']).get('cmd')==cmd}
-        for x in reversed(inputs):
-            if x.get('type')=='function_call_output' and x['call_id'] in calls:return x['output']
-    return None
-def run_tool(cmd, p, text=None):
-    until(lambda:'esc to interrupt' not in screen(p) and 'Ask Codex to do anything' in screen(p))
-    start=time.time()
-    action('exec_command',dict(cmd=cmd,login=False))
-    prompt(text or 'Run the fixture command '+uuid.uuid4().hex[:5],p)
-    output=until(lambda:tool_result(start,cmd),20)
-    until(lambda:'esc to interrupt' not in screen(p))
+        for item in json.loads(req.read_text())['input']:
+            if item.get('type')=='function_call_output' and item.get('call_id')==cid:return item['output']
+def run_tool(cmd,p,text=None):
+    ready(p)
+    ticket=uuid.uuid4().hex
+    action('exec_command',dict(cmd=cmd,login=False),ticket=ticket)
+    prompt(text or 'Run fixture command '+uuid.uuid4().hex[:5],p)
+    output=until(lambda:ticket_result(ticket),25)
+    ready(p)
     print('$',cmd,'\n',output,flush=True)
     return output
 def setup_trust():
@@ -63,9 +65,12 @@ def mailbox():
     out=run_tool('herdr.py whoami',receiver)
     assert '"kind":"codex"' in out
     run_tool('herdr.py send probe --fyi -m hello',receiver)
-    data=host('herdr.py send receiver -m multiline -f message.txt') if False else host('herdr.py send receiver -f message.txt')
+    ready(receiver)
+    data=host('herdr.py send receiver -f message.txt')
+    if data['state']=='queued':data=host('herdr.py wait '+data['id']+' --delivered --timeout 15')['messages'][0]
     assert data['state']=='submitted'
-    until(lambda:'line 20 雪' in screen(receiver) or any('line 20 雪' in f.read_text() for f in root.glob('*.req')))
+    until(lambda:any('line 20 雪' in str(json.loads(f.read_text())['input']) for f in root.glob('*.req')))
+    ready(receiver)
     # The sender blocks in ask while the recipient answers through the installed rule.
     (root/'hold').touch()
     path=root/'ask.out'; shell('herdr.py ask receiver -m ask-fixture --timeout 30 > '+str(path),parent)
@@ -95,17 +100,47 @@ def lifecycle():
     assert data['state']=='ready'
     return data['pane']
 def short(p,n=12):
+    (root/'instant').touch()
     tally={}
     for i in range(n):
+        ready(p)
         d=host('herdr.py send receiver --fyi -m fast-'+str(i),20)
         key=(d['state'],d.get('reason'));tally[key]=tally.get(key,0)+1
         until(lambda:'esc to interrupt' not in screen(p))
+    (root/'instant').unlink()
     print('instant endpoint turns',n,tally,flush=True)
 def untrusted():
     new=root/'new-project';new.mkdir();sp.run(['git','init','-q',str(new)],check=True)
     data=host('herdr.py spawn first --profile codex --timeout 7 --cwd '+str(new)+' -m task')
     assert data['state']=='needs_user' and data['task_state']=='queued'
     key('enter',data['pane']);host('herdr.py wait '+data['task_msg']+' --delivered --timeout 15')
+def record(p):
+    text=run_tool('herdr.py whoami',p)
+    return json.loads(text.split('Output:\n')[-1].strip())['session_id']
+def identity(p):
+    rid=record(p);tid=uuid.uuid4().hex
+    action('spawn_agent',dict(message='CHILD-IDENTITY-FIXTURE'),namespace='multi_agent_v1',ticket=tid)
+    prompt('Run the subagent identity check',p)
+    print('spawn result',until(lambda:ticket_result(tid),25),flush=True)
+    print('subagent whoami',until(lambda:ticket_result('childwho'),25),flush=True)
+    ids=until(lambda:ticket_result('childids'),25)
+    print('child CODEX_SESSION_ID and CODEX_THREAD_ID',ids,flush=True)
+    assert rid in ids and len(set(ids.split('Output:\n')[-1].strip().splitlines()))==2
+    (root/'expected-root').write_text(rid)
+def switches(p):
+    original=record(p)
+    if (root/'expected-root').exists():assert original==(root/'expected-root').read_text()
+    ready(p);prompt('/new',p);time.sleep(1.5);new=record(p);assert new!=original
+    ready(p);prompt('/fork',p);time.sleep(2);fork=record(p);assert fork!=new
+    ready(p);key('left',p);time.sleep(.7)
+    print('agent picker:',screen(p).strip()[:2200],flush=True)
+    # Select the next existing thread in the command center.
+    key('down',p);key('enter',p);time.sleep(1)
+    print('after picker:',screen(p).strip()[-1400:],flush=True)
+    picked=record(p)
+    print('original/new/fork/picked',original,new,fork,picked,flush=True)
+    assert picked!=fork
+
 try:
     setup()
     setup_trust()
@@ -116,7 +151,9 @@ try:
     receiver=install()
     mid=check('identity, send, ask, reply, multiline',mailbox)
     if mid:check('shell syntax in the project workspace',lambda:quote_checks(mid))
+    check('root and subagent',lambda:identity(receiver))
     resumed=check('suspend and resume',lifecycle)
+    if resumed:check('new, fork, agent picker',lambda:switches(resumed))
     if resumed:check('short turns',lambda:short(resumed))
     check('untrusted project',untrusted)
 finally:

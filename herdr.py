@@ -295,6 +295,10 @@ def codex_box_problem(screen):
         marker, style = row[0]
         if style != BOLD:  # transcripts are dim and menu selections are reversed
             continue
+        # Color themes can highlight the numbered selection using a background
+        # instead of reverse video.
+        if re.match(r"› \d+\. ", plain[i]):
+            return "input_box_not_found"
         if marker == "!":
             return "shell_mode"
         content = [style for c, style in row[1:] if not c.isspace()]

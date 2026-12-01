@@ -79,23 +79,33 @@ def serve():
             def event(typ,**kw):
                 self.wfile.write(('event: '+typ+'\ndata: '+json.dumps(dict(type=typ,**kw))+'\n\n').encode()); self.wfile.flush()
             event('response.created',response=dict(id=rid,status='in_progress',object='response',output=[]))
+            time.sleep(0.0 if (root/'instant').exists() else .9)
             if (root/'hold').exists():
                 for _ in range(200):
                     if not (root/'hold').exists():break
                     time.sleep(.1)
             action=root/'action.json'
-            if action.exists():
+            a=None
+            inputs=d.get('input',[])
+            if any(x.get('role')=='user' and 'CHILD-IDENTITY-FIXTURE' in str(x.get('content')) for x in inputs):
+                for token,cmd in [('childwho','herdr.py whoami'),('childids','printenv CODEX_SESSION_ID CODEX_THREAD_ID')]:
+                    if not (root/token).exists():
+                        a=dict(name='exec_command',args=dict(cmd=cmd,login=False),ticket=token)
+                        break
+            if a is None and action.exists():
                 a=json.loads(action.read_text());action.unlink()
+            if a:
                 item=dict(type='function_call',id=rid+'i',call_id=rid+'c',name=a['name'],arguments=json.dumps(a['args']))
-                if 'namespace' in a:item['namespace']=a['namespace']
+                if a.get('namespace'):item['namespace']=a['namespace']
+                if a.get('ticket'):(root/a['ticket']).write_text(item['call_id'])
             else:
                 item=dict(type='message',id=rid+'i',role='assistant',content=[dict(type='output_text',text='OK.')])
             event('response.output_item.added',output_index=0,item=item)
             event('response.output_item.done',output_index=0,item=item)
             event('response.completed',response=dict(id=rid,status='completed',object='response',output=[item]))
     ThreadingHTTPServer(('127.0.0.1',int(os.environ['PORT'])),Endpoint).serve_forever()
-def action(name,args,namespace=None):
-    d=dict(name=name,args=args)
+def action(name,args,namespace=None,ticket=None):
+    d=dict(name=name,args=args,ticket=ticket)
     if namespace:d['namespace']=namespace
     (root/'action.json').write_text(json.dumps(d))
 def captures():
