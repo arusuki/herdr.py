@@ -53,6 +53,7 @@ PROTOCOL = (
 # The status provider feature is read from the app server at TUI startup.
 # An embedded server makes these overrides apply to this particular pane.
 CODEX_NATIVE_ARGS = ["--no-daemon", "--disable", "tui_extensions_statusline"]
+CODEX_VIEW_HINT = "open the main Codex view and check its status line (see Codex delivery in README.md)"
 DEFAULT_CONFIG = {
     "max_children": 4,
     "max_depth": 1,
@@ -338,22 +339,30 @@ def codex_native_launch(herdr, pane):
     return not args
 
 
-def codex_main_status(rows, terminal_title):
+# herdr emits a reset between cells with different styles. The text of the
+# navigation hint samples Codex's secondary foreground in the current theme.
+CODEX_FG = r"\x1b\[(38;(?:2;\d+;\d+;\d+|5;\d+))m"
+CODEX_HINT_COLOR = re.compile(CODEX_FG + r" *for (?:agents|shortcuts)\b")
+CODEX_LAST_COLOR = re.compile(CODEX_FG + r"[^\x1b]*[^\s\x1b][^\S\n]*(?:\x1b\[0m)? *$")
+
+
+def codex_main_status(rows, terminal_title, footer):
     """Codex appends the viewed agent to the native status line when browsing subagents."""
     status = " ".join(SGR.sub("", row).strip() for row in rows)
     fields = status.split(" · ")
     last = fields[-1]
+    if status.endswith(("…", " ·")):
+        return False  # the clipped suffix may contain an agent label
     if last == "Main [default]":
         return True
+    if "\x1b[38" in footer or any("\x1b[38" in row for row in rows):
+        # Native items have their own colors. An appended agent name, even on
+        # a continuation row, uses the same foreground as the navigation hint.
+        hint = CODEX_HINT_COLOR.search(footer)
+        item = CODEX_LAST_COLOR.search(rows[-1])
+        return bool(hint and item and hint[1] != item[1])
     if re.fullmatch(r"(?:.+ )?\[[^\]]+\]", last) or last == "Agent":
         return False
-    # With no role configured the appended label is just a nickname. In
-    # herdr's ANSI rows it shares the separator's color. A separately colored
-    # native item starts a new run on the same row, directly after the dot.
-    raw = "\n".join(rows)
-    if "\x1b[38" in raw:
-        _, dot, after_dot = raw.rpartition("·")
-        return bool(dot and re.match(r" \x1b\[0m\x1b\[38[;:][\d;:]+m[^\s\x1b]", after_dot))
     # Monochrome loses that distinction. Recognize the default directory and
     # corroborate a free-text thread name against the independent OSC title.
     if len(fields) == 2 and (last.startswith(("/", "~/")) or last == "~"):
@@ -405,7 +414,7 @@ def codex_box_problem(screen, terminal_title=None, *, native_status=False):
             # identifies the root without the row.
             labels = re.split(r" {2,}| · ", below[-1].strip())
             return None if "Main [default]" in labels else "thread_unverified"
-        if native_status and codex_main_status(rows, terminal_title):
+        if native_status and codex_main_status(rows, terminal_title, lines[-1]):
             return None
         return "thread_unverified"
     return "input_box_not_found"
@@ -929,6 +938,8 @@ class App:
             out["reason"] = "awaited"
         elif m["state"] == "queued" and m["reason"] in ("input_unverifiable", "shell_recipient"):
             out["next"] = f"nothing: it stays in the mailbox until {out['to']} runs herdr.py inbox or wait"
+        elif m["state"] == "queued" and m["reason"] == "thread_unverified":
+            out["next"] = f"{CODEX_VIEW_HINT}, then herdr.py wait {id} --delivered"
         elif m["state"] in ("queued", "submitting"):
             out["next"] = f"herdr.py wait {id} --delivered"
         if m["state"] == "uncertain":
@@ -1309,7 +1320,8 @@ class App:
                 out["next"] = f"herdr.py wait {task} --delivered"
             return out, OK
         out["reason"] = reason
-        out["next"] = f"ask the user to answer {args.name} in its pane" + (
+        hint = CODEX_VIEW_HINT if reason == "thread_unverified" else f"ask the user to answer {args.name} in its pane"
+        out["next"] = hint + (
             f", then herdr.py wait {task} --delivered" if task else ""
         )
         with contextlib.suppress(Exception):

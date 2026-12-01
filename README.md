@@ -123,6 +123,23 @@ reports a path or has no ID yet, have the resumed Codex run `herdr.py whoami`
 **before a peer sends to it**. Otherwise the new process can get a separate
 mailbox and messages queued for the old process can remain there.
 
+### Codex delivery
+
+`thread_unverified` means the receiving pane could be showing a subagent.
+`send` leaves the message `queued`, and `spawn` or `resume` can return
+`needs_user`. Return to `Main [default]` in the agent picker. Use the Codex
+launch command above for delivery based on the native status line.
+
+On a color terminal, keep `tui.status_line_use_colors = true`. A single native
+item, a title containing ` · `, a title such as `[x]`, `Review [x]` or `Agent`,
+and a wrap immediately after the separator can all be recognized when the final
+item has a distinct color. The agent label uses the navigation hint's color.
+If the colors coincide or are disabled, restore the default status items and
+colors. On monochrome terminals, use the default model and directory fields
+and `/rename` a title with ambiguous punctuation or an agent-like name.
+Enlarge a pane that hides or truncates the status. Once the main view is
+visible, run `herdr.py wait ID --delivered` to retry the queued message.
+
 ## Configuration
 
 `~/.config/herdr-py/config.toml`, all optional:

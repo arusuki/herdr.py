@@ -1136,15 +1136,15 @@ class Box(unittest.TestCase):
 
     def test_codex_ansi_captures(self):
         reasons = {
-            "idle": None, "narrow": None, "narrow-after": None, "working": "working", "shell": "shell_mode",
+            "idle": None, "narrow": None, "narrow-after": "thread_unverified", "working": "working", "shell": "shell_mode",
             "draft": "draft", "working-draft": "draft", "multiline": "draft", "whitespace": "draft",
             "trust": "input_box_not_found", "approval": "input_box_not_found", "update": "input_box_not_found",
         }
         self.assertEqual(reasons.keys(), CODEX_SCREENS.keys())
         for screen, reason in reasons.items():
             with self.subTest(screen=screen):
-                # The narrow fixture wraps and elides the title. A monochrome
-                # free-text field needs the pane's independently reported title.
+                # Codex can elide the suffix containing the agent label, even
+                # when the visible part of a title agrees with the pane title.
                 title = "[herdr-msg md16dbf from=ae9d79052(shell) repl... | project" if screen == "narrow-after" else None
                 self.assertEqual(self.native_box_problem(CODEX_SCREENS[screen], title), reason)
 
@@ -1207,6 +1207,23 @@ class Box(unittest.TestCase):
             rows = idle.splitlines()
             rows[-2] += " · " + label
             self.assertIsNotNone(self.native_box_problem("\n".join(rows)))
+
+    def test_native_status_uses_the_last_items_color(self):
+        for theme in ("dark", "light"):
+            path = Path(__file__).parent / f"fixtures/codex-0.172.0-{theme}.json"
+            rows = json.loads(path.read_text("utf-8"))["plan"]
+            status = rows[-2]
+            start = status.rindex("\x1b[0m\x1b[38", 0, status.index("Synthetic timing probe"))
+            prefix, item = status[:start], status[start:]
+            for title in ("one · two", "[x]", "Review [x]", "Agent", "Meitner"):
+                row = item.replace("Synthetic timing probe", title)
+                for layout in ([prefix + row], ["  " + row], [prefix.rstrip(), "  " + row]):
+                    with self.subTest(theme=theme, title=title, layout=layout):
+                        self.assertIsNone(self.native_box_problem("\n".join([*rows[:-2], *layout, rows[-1]])))
+            hint_color = herdr.CODEX_HINT_COLOR.search(rows[-1])[1]
+            for title in ("Meitner", "Agent", "Review [x]"):
+                same_color = f"  \x1b[{hint_color}m{title}\x1b[0m"
+                self.assertEqual(self.native_box_problem("\n".join([*rows[:-2], same_color, rows[-1]])), "thread_unverified")
 
     def test_codex_requires_a_live_composer_and_known_footer(self):
         idle = CODEX_SCREENS["idle"]
