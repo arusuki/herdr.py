@@ -100,7 +100,9 @@ class FakeHerdr:
 
     def pane_process_info(self, pane_id):
         p = self.panes[pane_id]
-        return {"process_info": {"foreground_process_group_id": p["pgid"], "shell_pid": p["shell"]}}
+        processes = [{"name": "codex", "argv": ["codex", *p.get("args", herdr.CODEX_NATIVE_ARGS)]}] if p["agent"] == "codex" else []
+        return {"process_info": {"foreground_process_group_id": p["pgid"], "shell_pid": p["shell"],
+                                 "foreground_processes": processes}}
 
     def pane_read(self, pane_id, **_):
         return {"read": {"text": self.panes[pane_id]["screen"]}}
@@ -151,7 +153,7 @@ class FakeHerdr:
 
     def agent_start(self, name, kind, pane_id, args, timeout_ms):
         p = self.panes[pane_id]
-        p.update(name=name, launch_pending=True, agent_status="unknown", interactive_ready=False)
+        p.update(name=name, args=args, launch_pending=True, agent_status="unknown", interactive_ready=False)
         self.on_start(p, kind)
         return {}
 
@@ -935,6 +937,28 @@ class Codex(Case):
         out, _ = self.run_as(self.a, "send", "bob", "-m", "later")
         self.assertEqual((out["state"], out["reason"], self.h.prompts), ("queued", "working", []))
 
+    def test_codex_view_holds_and_redelivers_to_the_root(self):
+        path = Path(__file__).parent / "fixtures/codex-0.172.0-provider.json"
+        frames = json.loads(path.read_text("utf-8"))
+        self.b.update(agent="codex", args=["--no-daemon"], screen="\n".join(frames["colored-child"]))
+        out, _ = self.run_as(self.a, "send", "bob", "-m", "for the root")
+        self.assertEqual((out["state"], out["reason"], self.h.prompts), ("queued", "thread_unverified", []))
+        for name, rows in frames.items():
+            with self.subTest(name=name):
+                self.b.update(args=herdr.CODEX_NATIVE_ARGS if name.startswith("native-") else [], screen="\n".join(rows))
+                self.flush()
+                self.assertEqual(self.run_as(self.a, "show", out["id"])[0]["reason"], "thread_unverified")
+                self.assertFalse(self.h.prompts)
+        self.b["screen"] = CODEX_SCREENS["idle"]
+        for args in ([], ["--remote", "unix://test"], [*herdr.CODEX_NATIVE_ARGS, "-c", "features.tui_extensions_statusline=true"]):
+            self.b["args"] = args
+            self.flush()
+            self.assertFalse(self.h.prompts)
+        self.b["args"] = [*herdr.CODEX_NATIVE_ARGS, "-m", "gpt-5.4", "-c", "tui.status_line_use_colors=true"]
+        self.flush()
+        self.assertEqual(len(self.h.prompts), 1)
+        self.assertEqual(self.run_as(self.a, "show", out["id"])[0]["state"], "submitted")
+
     def test_thread_without_a_root_id_cannot_replace_the_record(self):
         self.b.update(agent="codex")
         self.assertIsNone(self.run_as(self.b, "whoami", CODEX_THREAD_ID="sub")[0]["session_id"])
@@ -1005,7 +1029,7 @@ class Codex(Case):
         self.assertEqual(self.h.prompts[-1][0], again["pane"])
         argv = [p["args"] for m, p in self.h.calls if m == "agent.start"]
         self.assertEqual(argv[1], argv[0] + ["resume", "T1"])
-        self.assertIn(herdr.PROTOCOL, json.loads(argv[0][1].removeprefix("developer_instructions=")))
+        self.assertIn(herdr.PROTOCOL, json.loads(argv[0][-1].removeprefix("developer_instructions=")))
 
     def test_never_guesses_a_missing_thread(self):
         old, _ = self.run_as(self.a, "spawn", "kid", "--profile", "codex")
@@ -1107,6 +1131,9 @@ class Waiters(Case):
 
 
 class Box(unittest.TestCase):
+    def native_box_problem(self, screen, title=None):
+        return herdr.codex_box_problem(screen, title, native_status=True)
+
     def test_codex_ansi_captures(self):
         reasons = {
             "idle": None, "narrow": None, "narrow-after": None, "working": "working", "shell": "shell_mode",
@@ -1119,10 +1146,10 @@ class Box(unittest.TestCase):
                 # The narrow fixture wraps and elides the title. A monochrome
                 # free-text field needs the pane's independently reported title.
                 title = "[herdr-msg md16dbf from=ae9d79052(shell) repl... | project" if screen == "narrow-after" else None
-                self.assertEqual(herdr.codex_box_problem(CODEX_SCREENS[screen], title), reason)
+                self.assertEqual(self.native_box_problem(CODEX_SCREENS[screen], title), reason)
 
     def test_attached_codex_colors_and_modes(self):
-        expected = {"idle": None, "plan": None, "nostatus": None, "draft": "draft", "working": "working",
+        expected = {"idle": None, "plan": None, "nostatus": "thread_unverified", "draft": "draft", "working": "working",
                     "shell": "shell_mode", "approval": "input_box_not_found", "trust": "input_box_not_found"}
         for theme, effort in [("dark", "max"), ("light", "ultra")]:
             path = Path(__file__).parent / f"fixtures/codex-0.172.0-{theme}.json"
@@ -1131,7 +1158,7 @@ class Box(unittest.TestCase):
             self.assertEqual(screens.keys(), reasons.keys())
             for name, rows in screens.items():
                 with self.subTest(theme=theme, name=name):
-                    self.assertEqual(herdr.codex_box_problem("\n".join(rows)), reasons[name])
+                    self.assertEqual(self.native_box_problem("\n".join(rows)), reasons[name])
 
     def test_codex_marker_attributes_and_footer_variants(self):
         idle = CODEX_SCREENS["idle"]
@@ -1139,10 +1166,10 @@ class Box(unittest.TestCase):
                                        ("1;2;38;5;9", "›", "input_box_not_found"),
                                        ("1;38;5;9;7", "›", "input_box_not_found")]:
             sample = idle.replace("\x1b[1m›", f"\x1b[{codes}m{glyph}")
-            self.assertEqual(herdr.codex_box_problem(sample), expected)
+            self.assertEqual(self.native_box_problem(sample), expected)
         for label in ("? for shortcuts", "? for shortcuts    100% context left", "← for agents · ? for shortcuts    IDE",
                       "? for shortcuts    Main [default] · Vim: Insert · Goal paused (/goal resume)"):
-            self.assertIsNone(herdr.codex_box_problem(idle.rsplit("\n", 1)[0] + "\n  " + label))
+            self.assertIsNone(self.native_box_problem(idle.rsplit("\n", 1)[0] + "\n  " + label))
 
     def test_codex_activity_hint_variants(self):
         rows = CODEX_SCREENS["working"].splitlines()
@@ -1154,12 +1181,12 @@ class Box(unittest.TestCase):
                        "• Working \x1b[2m(0s • esc…\x1b[0m"):
             with self.subTest(status=status):
                 rows[i] = status
-                self.assertEqual(herdr.codex_box_problem("\n".join(rows)), "working")
+                self.assertEqual(self.native_box_problem("\n".join(rows)), "working")
         # A time in the transcript does not by itself identify the live status widget.
         idle = CODEX_SCREENS["idle"]
-        self.assertIsNone(herdr.codex_box_problem("• Working \x1b[2m(7s)\x1b[0m\n" + idle))
+        self.assertIsNone(self.native_box_problem("• Working \x1b[2m(7s)\x1b[0m\n" + idle))
         rows[i] = "• Read the report (7s)"
-        self.assertIsNone(herdr.codex_box_problem("\n".join(rows), "First verification turn | project"))
+        self.assertIsNone(self.native_box_problem("\n".join(rows), "First verification turn | project"))
 
     def test_codex_subagent_views(self):
         path = Path(__file__).parent / "fixtures/codex-0.172.0-subagents.json"
@@ -1168,27 +1195,27 @@ class Box(unittest.TestCase):
             screen = "\n".join(rows)
             with self.subTest(name=name):
                 if name.startswith("parent"):
-                    self.assertIsNone(herdr.codex_box_problem(screen))
+                    self.assertIsNone(self.native_box_problem(screen))
                 else:
-                    self.assertIsNotNone(herdr.codex_box_problem(screen))
+                    self.assertIsNotNone(self.native_box_problem(screen))
         # A nickname sharing the secondary separator color is still a child
         # label even if it happens to match the terminal title.
         child = "\n".join(screens["child-view"])
-        self.assertEqual(herdr.codex_box_problem(child, "Meitner | project"), "thread_unverified")
+        self.assertEqual(self.native_box_problem(child, "Meitner | project"), "thread_unverified")
         idle = CODEX_SCREENS["idle"]
         for label in ("Robie [explorer]", "Robie", "[explorer]", "Agent"):
             rows = idle.splitlines()
             rows[-2] += " · " + label
-            self.assertIsNotNone(herdr.codex_box_problem("\n".join(rows)))
+            self.assertIsNotNone(self.native_box_problem("\n".join(rows)))
 
     def test_codex_requires_a_live_composer_and_known_footer(self):
         idle = CODEX_SCREENS["idle"]
         for changed in (herdr.SGR.sub("", idle), idle + "\n  Enter to confirm",
                         idle.rsplit("\n", 1)[0] + "\n  ? for shortcuts    Vim: Normal",
                         idle.replace("Ask Codex to do anything", "Unknown text")):
-            self.assertEqual(herdr.codex_box_problem(changed), "input_box_not_found")
+            self.assertEqual(self.native_box_problem(changed), "input_box_not_found")
         mimic = idle.replace("\x1b[2mAsk Codex", "Ask Codex")
-        self.assertEqual(herdr.codex_box_problem(mimic), "draft")
+        self.assertEqual(self.native_box_problem(mimic), "draft")
 
     def test_dim_color_codes(self):
         ok = f"{RULE}\n\x1b[38;5;2m❯\x1b[39m\xa0\x1b[2;38;2;1;2;3mghost\x1b[22m\n{RULE}"

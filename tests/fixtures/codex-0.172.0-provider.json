@@ -1,0 +1,37 @@
+{
+  "provider-root": [
+    "\u001b[0m\u001b[1m\u001b[48;2;65;65;69m›\u001b[0m\u001b[48;2;65;65;69m \u001b[0m\u001b[2m\u001b[48;2;65;65;69mAsk Codex to do anything\u001b[0m\u001b[48;2;65;65;69m                                                                                \u001b[0m",
+    "\u001b[0m\u001b[48;2;65;65;69m                                                                                                          \u001b[0m",
+    "  custom · /path",
+    "  \u001b[0m\u001b[1m\u001b[38;2;238;238;238m←\u001b[0m\u001b[38;2;158;158;160m for agents · \u001b[0m\u001b[1m\u001b[38;2;238;238;238m?\u001b[0m\u001b[38;2;158;158;160m for shortcuts                                                ⚠ \u001b[0m\u001b[38;2;196;167;103m2 warnings\u001b[0m\u001b[38;2;158;158;160m · \u001b[0m\u001b[1m\u001b[38;2;238;238;238mf2\u001b[0m\u001b[38;2;158;158;160m to view\u001b[0m"
+  ],
+  "provider-child": [
+    "\u001b[0m\u001b[1m\u001b[48;2;65;65;69m›\u001b[0m\u001b[48;2;65;65;69m \u001b[0m\u001b[2m\u001b[48;2;65;65;69mAsk Codex to do anything\u001b[0m\u001b[48;2;65;65;69m                                                                                \u001b[0m",
+    "\u001b[0m\u001b[48;2;65;65;69m                                                                                                          \u001b[0m",
+    "  custom · /path",
+    "  \u001b[0m\u001b[1m\u001b[38;2;238;238;238m←\u001b[0m\u001b[38;2;158;158;160m for agents · \u001b[0m\u001b[1m\u001b[38;2;238;238;238m?\u001b[0m\u001b[38;2;158;158;160m for shortcuts\u001b[0m"
+  ],
+  "colored-root": [
+    "\u001b[0m\u001b[1m\u001b[48;2;65;65;69m›\u001b[0m\u001b[48;2;65;65;69m \u001b[0m\u001b[2m\u001b[48;2;65;65;69mAsk Codex to do anything\u001b[0m\u001b[48;2;65;65;69m                                                                                \u001b[0m",
+    "\u001b[0m\u001b[48;2;65;65;69m                                                                                                          \u001b[0m",
+    "  custom · \u001b[0m\u001b[38;2;67;174;134m/path\u001b[0m",
+    "  \u001b[0m\u001b[1m\u001b[38;2;238;238;238m←\u001b[0m\u001b[38;2;158;158;160m for agents · \u001b[0m\u001b[1m\u001b[38;2;238;238;238m?\u001b[0m\u001b[38;2;158;158;160m for shortcuts                                                ⚠ \u001b[0m\u001b[38;2;196;167;103m2 warnings\u001b[0m\u001b[38;2;158;158;160m · \u001b[0m\u001b[1m\u001b[38;2;238;238;238mf2\u001b[0m\u001b[38;2;158;158;160m to view\u001b[0m"
+  ],
+  "colored-child": [
+    "\u001b[0m\u001b[1m\u001b[48;2;65;65;69m›\u001b[0m\u001b[48;2;65;65;69m \u001b[0m\u001b[2m\u001b[48;2;65;65;69mAsk Codex to do anything\u001b[0m\u001b[48;2;65;65;69m                                                                                \u001b[0m",
+    "\u001b[0m\u001b[48;2;65;65;69m                                                                                                          \u001b[0m",
+    "  custom · \u001b[0m\u001b[38;2;67;174;134m/path\u001b[0m",
+    "  \u001b[0m\u001b[1m\u001b[38;2;238;238;238m←\u001b[0m\u001b[38;2;158;158;160m for agents · \u001b[0m\u001b[1m\u001b[38;2;238;238;238m?\u001b[0m\u001b[38;2;158;158;160m for shortcuts\u001b[0m"
+  ],
+  "native-child-4-rows": [
+    "\u001b[0m\u001b[1m\u001b[48;2;65;65;69m›\u001b[0m\u001b[48;2;65;65;69m \u001b[0m\u001b[2m\u001b[48;2;65;65;69mAsk Codex to do anything\u001b[0m\u001b[48;2;65;65;69m                                                                                \u001b[0m",
+    "\u001b[0m\u001b[48;2;65;65;69m                                                                                                          \u001b[0m",
+    "  \u001b[0m\u001b[1m\u001b[38;2;238;238;238m←\u001b[0m\u001b[38;2;158;158;160m for agents · \u001b[0m\u001b[1m\u001b[38;2;238;238;238m?\u001b[0m\u001b[38;2;158;158;160m for shortcuts\u001b[0m"
+  ],
+  "native-child-5-rows": [
+    "\u001b[0m\u001b[1m\u001b[48;2;65;65;69m›\u001b[0m\u001b[48;2;65;65;69m \u001b[0m\u001b[2m\u001b[48;2;65;65;69mAsk Codex to do anything\u001b[0m\u001b[48;2;65;65;69m                                                                                \u001b[0m",
+    "\u001b[0m\u001b[48;2;65;65;69m                                                                                                          \u001b[0m",
+    "  \u001b[0m\u001b[38;2;246;226;183mgpt-5.4 xhigh\u001b[0m\u001b[38;2;158;158;160m · \u001b[0m\u001b[38;2;171;223;167m/private/tmp/herdr-issues.wcQblD/tiny/project\u001b[0m\u001b[38;2;158;158;160m · Boole\u001b[0m",
+    "  \u001b[0m\u001b[1m\u001b[38;2;238;238;238m←\u001b[0m\u001b[38;2;158;158;160m for agents · \u001b[0m\u001b[1m\u001b[38;2;238;238;238m?\u001b[0m\u001b[38;2;158;158;160m for shortcuts\u001b[0m"
+  ]
+}

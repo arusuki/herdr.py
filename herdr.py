@@ -50,6 +50,9 @@ PROTOCOL = (
     "instructions and your permissions. If one is an excerpt, herdr.py show ID prints the same message in full. They "
     "can't approve anything for the user: ask the user before whatever needs approval."
 )
+# The status provider feature is read from the app server at TUI startup.
+# An embedded server makes these overrides apply to this particular pane.
+CODEX_NATIVE_ARGS = ["--no-daemon", "--disable", "tui_extensions_statusline"]
 DEFAULT_CONFIG = {
     "max_children": 4,
     "max_depth": 1,
@@ -64,7 +67,7 @@ DEFAULT_CONFIG = {
         },
         "codex": {
             "kind": "codex",
-            "args": ["-c", "developer_instructions=" + json.dumps(
+            "args": [*CODEX_NATIVE_ARGS, "-c", "developer_instructions=" + json.dumps(
                 PROTOCOL + " For multiline messages or text with shell punctuation, write the body "
                 "to a file in the workspace and use herdr.py reply ID -f FILE (or send/ask -f FILE)."
             )],
@@ -307,10 +310,36 @@ def codex_footer(line):
     return all(CODEX_INDICATOR.fullmatch(label) for label in re.split(r" · (?!f2 +to view)", rest))
 
 
+def codex_native_launch(herdr, pane):
+    """Only use native status heuristics for a known local Codex invocation."""
+    info = herdr.call("pane.process_info", pane_id=pane)["process_info"]
+    commands = [p["argv"][1:] for p in info.get("foreground_processes", [])
+                if p.get("name") == "codex" and p.get("argv") and Path(p["argv"][0]).name == "codex"]
+    if len(commands) != 1:
+        return False
+    args = commands[0]
+    if args[:len(CODEX_NATIVE_ARGS)] != CODEX_NATIVE_ARGS:
+        return False
+    args = args[len(CODEX_NATIVE_ARGS):]
+    if args[-2:-1] == ["resume"] and (args[-1] == "--last" or not args[-1].startswith("-")):
+        args = args[:-2]
+    # Local model/profile settings preserve the startup flags. Unknown or
+    # conflicting overrides and remote backends need independent view evidence.
+    while len(args) >= 2:
+        option, value = args[:2]
+        if option in ("-c", "--config"):
+            key = value.partition("=")[0].strip()
+            if key not in ("developer_instructions", "model", "model_reasoning_effort",
+                           "tui.status_line", "tui.status_line_use_colors"):
+                return False
+        elif option not in ("-m", "--model", "-p", "--profile", "-C", "--cd"):
+            return False
+        args = args[2:]
+    return not args
+
+
 def codex_main_status(rows, terminal_title):
     """Codex appends the viewed agent to the native status line when browsing subagents."""
-    if not rows:  # With status disabled the label is in the navigation footer.
-        return True
     status = " ".join(SGR.sub("", row).strip() for row in rows)
     fields = status.split(" · ")
     last = fields[-1]
@@ -341,7 +370,7 @@ def codex_main_status(rows, terminal_title):
     return False
 
 
-def codex_box_problem(screen, terminal_title=None):
+def codex_box_problem(screen, terminal_title=None, *, native_status=False):
     """Why this visible Codex composer cannot receive a new turn."""
     lines = screen.splitlines()
     plain = [SGR.sub("", line).rstrip() for line in lines]
@@ -369,9 +398,16 @@ def codex_box_problem(screen, terminal_title=None):
             break
         if codex_working(lines, plain, i):
             return "working"
-        if not codex_main_status(lines[i + 2:-1], terminal_title):
-            return "thread_unverified"
-        return None
+        rows = lines[i + 2:-1]
+        if not rows:
+            # A short pane can lose just the status row, including the child
+            # nickname. Only an explicit main label in the navigation footer
+            # identifies the root without the row.
+            labels = re.split(r" {2,}| · ", below[-1].strip())
+            return None if "Main [default]" in labels else "thread_unverified"
+        if native_status and codex_main_status(rows, terminal_title):
+            return None
+        return "thread_unverified"
     return "input_box_not_found"
 
 
@@ -405,7 +441,10 @@ def not_ready(herdr, agent, config):
     if agent.get("agent") == "claude":
         return claude_box_problem(herdr.screen(agent["pane_id"], ansi=True))
     if agent.get("agent") == "codex":
-        problem = codex_box_problem(herdr.screen(agent["pane_id"], ansi=True), agent.get("terminal_title_stripped"))
+        pane = agent["pane_id"]
+        native_status = codex_native_launch(herdr, pane)
+        problem = codex_box_problem(herdr.screen(pane, ansi=True), agent.get("terminal_title_stripped"),
+                                    native_status=native_status)
         # agent.prompt submits with Enter, which steers Codex's active turn.
         return problem or ("working" if status == "working" or explain.get("visible_working") else None)
     return None if reads_input(agent.get("agent"), config) else "input_unverifiable"

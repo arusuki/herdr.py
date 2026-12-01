@@ -86,8 +86,17 @@ directory when Codex protects that directory from agent writes.
 The built-in `codex` profile supplies the messaging protocol through Codex's
 `developer_instructions` setting. If you already set that field, put the
 protocol shown above in your `AGENTS.md` and define `[profile.codex]` with
-`kind = "codex"` in herdr.py's configuration to keep your existing instructions.
-For a Codex pane you start yourself, use the same `AGENTS.md` instructions.
+`kind = "codex"` and `args = ["--no-daemon", "--disable", "tui_extensions_statusline"]`.
+The built-in profile also uses these flags. They select the embedded app server
+and disable custom status providers for that session. A provider can draw the
+same status line in both the root and a subagent.
+
+For a pane you start yourself, use the same `AGENTS.md` instructions and run
+`codex --no-daemon --disable tui_extensions_statusline`. To resume, append
+`resume ID`. Local model, profile and directory options can follow the startup
+flags. herdr.py checks the receiving process's arguments before relying on
+native status items. With an unrecognized launch it requires an explicit
+`Main [default]` in the navigation footer.
 
 With `workspace-write`, both macOS and Linux can deny writes to the mailbox
 outside the workspace and connections to herdr's Unix socket. The supplied
@@ -151,8 +160,9 @@ its `--allowedTools` and `--append-system-prompt` (see `DEFAULT_CONFIG`).
   retry delivery, and `wait --delivered` keeps trying. Queued messages expire
   after a day.
   In Codex the parser looks for the bold composer marker, dim placeholder and
-  empty-composer navigation hints. It accepts Plan mode and the context meter
-  with the status line disabled. Menus, unknown footer labels or keybindings,
+  empty-composer navigation hints. It accepts Plan mode. With the status line
+  disabled it requires `Main [default]` beside the navigation hints. Menus,
+  unknown footer labels or keybindings,
   Vim normal/replace mode, an animation obscuring the placeholder, and a missing
   navigation hint keep a message queued. When viewing a subagent, return to
   `Main [default]` to receive the root's messages. An ambiguous status label
