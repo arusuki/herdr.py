@@ -16,6 +16,7 @@ import secrets
 import shutil
 import socket
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -30,6 +31,7 @@ import tomllib
 OK, ERROR, USAGE, TIMEOUT, UNREACHABLE, UNCERTAIN = range(6)
 
 NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+THREAD_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
 INLINE_BYTES = 4096  # longer bodies are sent as an excerpt and `show`
 MAX_BYTES = 1 << 20
 EXPIRE_S = 24 * 3600  # a message that can't be delivered for this long fails
@@ -37,7 +39,7 @@ SUBMITTING_S = 60  # a submission older than this lost its process
 WAIT_LEASE_S = 10  # a waiter that doesn't renew its wait is gone
 START_S = 450  # no start takes longer: a worktree, then an agent
 SHELL_S = 10  # how long a new pane's shell may take to show its prompt
-PROMPT_TIMEOUT_S = 15
+SUBMIT_TIMEOUT_S = 15
 
 # Agents may message without asking the user; starting and stopping sessions
 # is left out on purpose.
@@ -190,6 +192,41 @@ def exists(pid, group=False):
     return True
 
 
+def process_info(pid):
+    if sys.platform.startswith("linux"):
+        # The parenthesized comm field may contain spaces or a closing parenthesis.
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[-1].split()
+        parent, group = fields[1:3]
+        executable = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+    else:
+        output = subprocess.check_output(["/bin/ps", "-ww", "-o", "ppid=,pgid=,comm=", "-p", str(pid)],
+                                         stderr=subprocess.DEVNULL, timeout=2)
+        parent, group, executable = os.fsdecode(output).strip().split(None, 2)
+    return int(parent), int(group), os.path.basename(executable)
+
+
+def caller_in_pane(pgid, shell, kind):
+    """Trace the caller to the pane shell through its reported foreground job."""
+    pid, seen, in_job = os.getpid(), set(), False
+    try:
+        while pid > 1 and pid not in seen:
+            if pid == shell:
+                return in_job or (kind is None and pgid == shell)
+            seen.add(pid)
+            pid, group, name = process_info(pid)
+            # A shared daemon can itself descend from the first pane's TUI.
+            # Crossing its separate group would attribute its clients to that TUI.
+            if name in ("codex", "codex-app-server") or name.startswith(("codex-aarch64-", "codex-x86_64-")):
+                if kind != "codex" or group != pgid:
+                    return False
+                in_job = True
+            elif kind != "codex" and group == pgid:
+                in_job = True
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass  # A hidden or incomplete process tree cannot establish identity.
+    return False
+
+
 def gone(pgid, shell):
     """Whether the process group certainly ended.
 
@@ -204,14 +241,11 @@ def gone(pgid, shell):
 SGR = re.compile(r"\x1b\[([0-9;:]*)m|\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?")
 
 
-BOLD, DIM, REVERSE = 1, 2, 4
-
-
 def styled(line):
-    """Visible characters with the SGR attributes used to identify a composer."""
-    out, style, at = [], 0, 0
+    """The visible characters and dim attributes of a Claude composer row."""
+    out, dim, at = [], False, 0
     for m in SGR.finditer(line):
-        out += [(c, style) for c in line[at : m.start()]]
+        out += [(c, dim) for c in line[at : m.start()]]
         at = m.end()
         codes = (m.group(1) or "0").split(";") if m.group(0).endswith("m") else []
         i = 0
@@ -219,20 +253,12 @@ def styled(line):
             if codes[i] in ("38", "48", "58") and i + 1 < len(codes):
                 i += 5 if codes[i + 1] == "2" else 3  # a color's own numbers
                 continue
-            if codes[i] in ("", "0"):
-                style = 0
-            elif codes[i] == "1":
-                style |= BOLD
+            if codes[i] in ("", "0", "22"):
+                dim = False
             elif codes[i] == "2":
-                style |= DIM
-            elif codes[i] == "7":
-                style |= REVERSE
-            elif codes[i] == "22":
-                style &= ~(BOLD | DIM)
-            elif codes[i] == "27":
-                style &= ~REVERSE
+                dim = True
             i += 1
-    return out + [(c, style) for c in line[at:]]
+    return out + [(c, dim) for c in line[at:]]
 
 
 def claude_box_problem(screen):
@@ -255,132 +281,11 @@ def claude_box_problem(screen):
         return "shell_mode"
     if box[0][0] != "❯":
         return "input_box_not_found"
-    return "draft" if any(not style & DIM for _, style in box[1:]) else None
+    return "draft" if any(not dim for _, dim in box[1:]) else None
 
 
-# The left navigation hints only appear on an empty, focused composer.
-# Match passive indicators individually so that an unfamiliar action stays queued.
-CODEX_NAV = re.compile(r"  (?:← +for agents(?: · \? +for shortcuts)?|\? +for shortcuts)")
-CODEX_INDICATOR = re.compile(
-    r"Plan mode(?: \((?:shift\+tab|⇧tab) to cycle\))?|(?:100|[1-9]?\d)% context left|IDE(?: context)?"
-    r"|Main \[default\]|Vim: Insert|⚠ \d+ warnings?(?: · f2 +to view)?"
-    r"|(?:Pursuing goal|Goal achieved|Goal unmet)(?: \([^()]+\))?"
-    r"|Goal abandoned|Goal (?:paused|stalled|hit usage limits) \(/goal resume\)"
-)
-CODEX_CLOCK = r"\((?:\d+h )?(?:\d+m )?\d+s"
-CODEX_ACTIVITY = re.compile(r" *(?![›»!])\S.* " + CODEX_CLOCK + r" [•·] [^()]+ to interrupt\)(?: · .*)?")
-CODEX_SHORT_ACTIVITY = re.compile(
-    r" *(?![›»!])\S.* (?P<clock>" + CODEX_CLOCK + r")(?:\)(?: · .*)?|(?: [•·][^()]*)?…)"
-)
-
-
-def codex_working(lines, plain, prompt):
-    if any(CODEX_ACTIVITY.fullmatch(row) for row in plain[:prompt]):
-        return True
-    # A bare elapsed time or a clipped hint is weaker evidence. Check the dim
-    # clock in the live status slot, just above the composer's spacer rows.
-    i = prompt - 1
-    while i >= 0 and not plain[i]:
-        i -= 1
-    if prompt - i > 3:
-        return False
-    while i >= 0 and plain[i].startswith(("  └ ", "    ")):
-        i -= 1
-    match = CODEX_SHORT_ACTIVITY.fullmatch(plain[i]) if i >= 0 else None
-    if not match:
-        return False
-    start, end = match.span("clock")
-    return all(style & DIM for _, style in styled(lines[i])[start:end])
-
-
-def codex_footer(line):
-    nav = CODEX_NAV.match(line)
-    if not nav:
-        return False
-    rest = line[nav.end():]
-    if not rest:
-        return True
-    # Left and right use padding, labels on the same side use a middle dot.
-    if not rest.startswith(" "):
-        return False
-    rest = rest.strip().removeprefix("· ")
-    return all(CODEX_INDICATOR.fullmatch(label) for label in re.split(r" · (?!f2 +to view)", rest))
-
-
-def codex_main_status(rows, terminal_title):
-    """Codex appends the viewed agent to the native status line when browsing subagents."""
-    if not rows:  # With status disabled the label is in the navigation footer.
-        return True
-    status = " ".join(SGR.sub("", row).strip() for row in rows)
-    fields = status.split(" · ")
-    last = fields[-1]
-    if last == "Main [default]":
-        return True
-    if re.fullmatch(r"(?:.+ )?\[[^\]]+\]", last) or last == "Agent":
-        return False
-    # With no role configured the appended label is just a nickname. In
-    # herdr's ANSI rows it shares the separator's color. A separately colored
-    # native item starts a new run on the same row, directly after the dot.
-    raw = "\n".join(rows)
-    if "\x1b[38" in raw:
-        _, dot, after_dot = raw.rpartition("·")
-        return bool(dot and re.match(r" \x1b\[0m\x1b\[38[;:][\d;:]+m[^\s\x1b]", after_dot))
-    # Monochrome loses that distinction. Recognize the default directory and
-    # corroborate a free-text thread name against the independent OSC title.
-    if len(fields) == 2 and (last.startswith(("/", "~/")) or last == "~"):
-        return True
-    title, separator, _ = (terminal_title or "").rpartition(" | ")
-    if not separator or len(fields) != 3:
-        return False
-    if title == last:
-        return True
-    for short, other in ((title, last), (last, title)):
-        for ellipsis in ("…", "..."):
-            if short.endswith(ellipsis) and (prefix := short[:-len(ellipsis)]) and other.startswith(prefix):
-                return True
-    return False
-
-
-def codex_box_problem(screen, terminal_title=None):
-    """Why this visible Codex composer cannot receive a new turn."""
-    lines = screen.splitlines()
-    plain = [SGR.sub("", line).rstrip() for line in lines]
-    for i in reversed(range(len(lines))):
-        if not plain[i].startswith(("›", "»", "!")):
-            continue
-        row = styled(lines[i])
-        marker, style = row[0]
-        if style != BOLD:  # transcripts are dim and menu selections are reversed
-            continue
-        # Color themes can highlight the numbered selection using a background
-        # instead of reverse video.
-        if re.match(r"› \d+\. ", plain[i]):
-            return "input_box_not_found"
-        if marker == "!":
-            return "shell_mode"
-        content = [style for c, style in row[1:] if not c.isspace()]
-        if not content or any(not style & DIM or style & REVERSE for style in content):
-            return "draft"
-        if plain[i][1:] != " Ask Codex to do anything":
-            break
-        below = plain[i + 1:]
-        if (len(below) < 2 or below[0] or not codex_footer(below[-1])
-                or not all(re.fullmatch(r"  \S.*", row) for row in below[1:-1])):
-            break
-        if codex_working(lines, plain, i):
-            return "working"
-        if not codex_main_status(lines[i + 2:-1], terminal_title):
-            return "thread_unverified"
-        return None
-    return "input_box_not_found"
-
-
-def reads_input(kind, config):
-    """Whether messages may be typed into agents of this kind at all.
-
-    In others a draft or a shell mode can't be seen, so a message could submit
-    the one or run in the other, unless the user accepts that.
-    """
+def accepts_messages(kind, config):
+    """Whether the agent has a delivery method enabled."""
     return kind in ("claude", "codex") or kind in config["trust_input"]
 
 
@@ -404,11 +309,7 @@ def not_ready(herdr, agent, config):
         return "screen_not_recognized"
     if agent.get("agent") == "claude":
         return claude_box_problem(herdr.screen(agent["pane_id"], ansi=True))
-    if agent.get("agent") == "codex":
-        problem = codex_box_problem(herdr.screen(agent["pane_id"], ansi=True), agent.get("terminal_title_stripped"))
-        # agent.prompt submits with Enter, which steers Codex's active turn.
-        return problem or ("working" if status == "working" or explain.get("visible_working") else None)
-    return None if reads_input(agent.get("agent"), config) else "input_unverifiable"
+    return None if accepts_messages(agent.get("agent"), config) else "input_unverifiable"
 
 
 # --- The mailbox ------------------------------------------------------------
@@ -418,6 +319,7 @@ CREATE TABLE IF NOT EXISTS actors(
     id TEXT PRIMARY KEY, name TEXT, kind TEXT NOT NULL, terminal TEXT, pgid INTEGER,
     session TEXT, parent TEXT, profile TEXT, cwd TEXT,
     state TEXT NOT NULL, since REAL, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS codex_pane_roots(actor TEXT PRIMARY KEY, session TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS messages(
     seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, parent TEXT,
     sender TEXT NOT NULL, recipient TEXT NOT NULL, body TEXT NOT NULL,
@@ -478,6 +380,10 @@ class Store:
         marks = ",".join("?" * len(fields))
         self.run(f"INSERT INTO actors({','.join(fields)}) VALUES({marks})", *fields.values())
         return self.actor(fields["id"])
+
+    def has_root(self, actor):
+        # Earlier registrations did not verify which pane owned the shell tool.
+        return self.one("SELECT 1 FROM codex_pane_roots WHERE actor=? AND session=?", actor["id"], actor["session"]) is not None
 
     def add_message(self, sender, recipient, body, expects, parent=None, hops=0):
         id, now = "m" + secrets.token_hex(3), time.time()
@@ -584,23 +490,26 @@ def envelope(message, sender):
 # --- Commands ---------------------------------------------------------------
 
 
+def codex_root(session):
+    # The CLI also accepts session names. Only a recorded UUID identifies our root.
+    return session if isinstance(session, str) and THREAD_ID.fullmatch(session) else None
+
+
 def resumable(actor):
     session = actor["session"]
     if not actor["parent"] or not session:
         return False
-    # Older mailboxes may contain a rollout path reported by herdr. Passing a
-    # path or an option like --last to Codex would not identify this thread.
-    if actor["kind"] == "codex" and ("/" in session or session.startswith("-")):
-        return False
-    return actor["kind"] in ("claude", "codex")
+    if actor["kind"] == "codex":
+        return bool(codex_root(session))
+    return actor["kind"] == "claude"
 
 
 def reported_session(agent):
     ref = agent.get("agent_session") or {}
     # Codex resumes by thread ID. A path to a rollout is a different kind of
     # reference and must never overwrite the thread ID learned by whoami.
-    if agent.get("agent") == "codex" and ref.get("kind") != "id":
-        return None
+    if agent.get("agent") == "codex":
+        return codex_root(ref.get("value")) if ref.get("kind") == "id" else None
     return ref.get("value")
 
 
@@ -656,11 +565,20 @@ class App:
             raise Fail("no_foreground", "herdr can't tell which process this pane runs")
         # A command in the pane's foreground is the user's, typed into its
         # shell. Agents run theirs in process groups of their own.
-        if agent is None or not agent.get("agent") or pgid == shell or pgid == os.getpgrp():
+        kind = agent and agent.get("agent")
+        codex_env = self.env.get("CODEX_SESSION_ID") or self.env.get("CODEX_THREAD_ID")
+        if pgid == shell or (pgid == os.getpgrp() and not (kind == "codex" and codex_env)):
+            kind = None
+        if (kind == "codex" or codex_env) and not caller_in_pane(pgid, shell, kind):
+            raise Fail("codex_pane_unverified", "cannot verify that this Codex shell tool belongs to the pane; "
+                       "start Codex in the pane with --no-daemon and run herdr.py whoami")
+        if not kind:
             return self.identify(pane, shell, shell, "shell", None, None)
         if not agent.get("name"):
             agent["name"] = self.name_pane(pane["pane_id"], agent["agent"])
         session = self.env.get(SESSION_ENV.get(agent["agent"], ""))
+        if agent["agent"] == "codex":
+            session = codex_root(session)
         return self.identify(agent, pgid, shell, agent["agent"], agent["name"], session)
 
     def name_pane(self, pane, kind):
@@ -680,21 +598,25 @@ class App:
             if not row and session:
                 # The same session, resumed in another process or terminal.
                 olds = s.all("SELECT * FROM actors WHERE session=? AND kind=? ORDER BY created DESC", session, kind)
-                row = next((r for r in olds if r["pgid"] is None or gone(r["pgid"], shell)), None)
+                row = next((r for r in olds if (r["pgid"] is None or gone(r["pgid"], shell))
+                            and (kind != "codex" or s.has_root(r))), None)
                 # A start in progress will find its own process.
                 if row and row["state"] == "starting" and row["since"] > time.time() - START_S:
                     row = None
             if not row:
                 cwd = pane.get("foreground_cwd") or pane.get("cwd")
-                return s.add_actor(name=name, kind=kind, terminal=terminal, pgid=pgid,
-                                   session=session if record_session else None, cwd=cwd)
-            fields = {"terminal": terminal, "pgid": pgid, "name": name or row["name"]}
-            # `starting` ends when the start does.
-            if row["state"] != "starting" or row["since"] < time.time() - START_S:
-                fields["state"] = "live"
-            if session and record_session:
-                fields["session"] = session
-            return s.update(row["id"], **fields)
+                row = s.add_actor(name=name, kind=kind, terminal=terminal, pgid=pgid,
+                                  session=session if record_session else None, cwd=cwd)
+            else:
+                fields = {"terminal": terminal, "pgid": pgid, "name": name or row["name"]}
+                if row["state"] != "starting" or row["since"] < time.time() - START_S:
+                    fields["state"] = "live"
+                if session and record_session:
+                    fields["session"] = session
+                row = s.update(row["id"], **fields)
+            if kind == "codex" and session and record_session:
+                s.run("INSERT OR REPLACE INTO codex_pane_roots(actor,session) VALUES(?,?)", row["id"], session)
+            return row
 
     def unseen(self, terminal, kind, name, session):
         """The actor that `spawn` started here and whose process wasn't seen yet.
@@ -749,10 +671,10 @@ class App:
         agent = self.herdr.agent_in(actor["terminal"])
         if agent is None:
             return None, "not_running"
+        if agent.get("launch_pending") and agent.get("agent") != "codex":
+            return None, "blocked" if agent["agent_status"] == "blocked" else "starting"
         if agent.get("agent") not in (None, actor["kind"]):
             return None, "replaced"
-        if agent.get("launch_pending"):
-            return None, "blocked" if agent["agent_status"] == "blocked" else "starting"
         pgid, shell = self.herdr.foreground(agent["pane_id"])
         if not pgid or not shell:
             return None, "occupant_unknown"
@@ -766,47 +688,61 @@ class App:
             return None, "occupant_unknown"
         if pgid != actor["pgid"]:
             return None, "replaced" if gone(actor["pgid"], shell) else "suspended"
+        if agent.get("agent") is None:
+            return None, "occupant_unknown"
+        if actor["kind"] == "codex":
+            return agent, None if self.store.has_root(actor) else "root_unknown"
         return agent, not_ready(self.herdr, agent, self.config)
 
     def deliver(self, id):
-        """Try to type a queued message into its recipient."""
+        """Hand a queued message to its recipient once."""
         s, message = self.store, self.store.message(id)
         with s.tx():
-            # A waiter takes its reply itself. One submission at a time goes to
-            # a recipient, or the next would see the last one as a draft.
+            # A waiter takes its own reply. Serialize submissions to each recipient.
             if s.submitting(message["recipient"]) or s.awaited(message) or not s.move(id, "queued", "submitting"):
                 return
         actor, state, reason = s.actor(message["recipient"]), "queued", None
+        via = "queue" if actor["kind"] == "codex" else "prompt"
         try:
             agent, reason = self.obstacle(actor)
             if reason in ("not_running", "replaced") and not actor["session"]:
                 state = "failed"
             elif reason is None:
                 text = envelope(message, s.actor(message["sender"]))
-                # Whatever happens from here on, it may have been typed.
+                # An interrupted submission may already have reached the recipient.
                 state, reason = "uncertain", "interrupted"
-                state, reason = self.submit(agent, text)
+                if via == "queue":
+                    state, reason = self.queue_codex(actor["session"], text)
+                else:
+                    state, reason = self.submit(agent, text)
         except Fail as e:
             reason = e.code
             raise
         except Exception as e:
             reason = reason or f"check_failed: {e!r}"
         finally:
-            s.move(id, "submitting", state, reason, via="prompt" if state == "submitted" else None)
+            s.move(id, "submitting", state, reason, via=via if state == "submitted" else None)
+
+    def queue_codex(self, root, text):
+        try:
+            result = subprocess.run(
+                ["codex", "queue", "--thread", root, "--message", text], env=self.env, cwd="/",
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                text=True, errors="replace", timeout=SUBMIT_TIMEOUT_S,
+            )
+        except (FileNotFoundError, PermissionError) as e:  # the CLI could not start
+            return "queued", f"cannot run codex queue: {e}"
+        except subprocess.TimeoutExpired:
+            return "uncertain", "codex queue timed out"
+        if result.returncode:
+            return "uncertain", result.stderr.strip()[-1000:] or f"codex queue exited with status {result.returncode}"
+        return "submitted", None
 
     def submit(self, agent, text):
-        params = {"target": agent["pane_id"], "text": text}
-        if agent.get("agent") == "codex":
-            # Keep the recipient's submission lock until herdr observes a turn
-            # start. Otherwise a second sender can still see the old idle screen.
-            params["wait"] = {"until": ["working", "blocked", "done", "idle"], "timeout_ms": 6000}
         try:
-            self.herdr.call("agent.prompt", timeout=PROMPT_TIMEOUT_S, **params)
+            self.herdr.call("agent.prompt", target=agent["pane_id"], text=text, timeout=SUBMIT_TIMEOUT_S)
         except HerdrError as e:
-            # These say that herdr typed nothing; of others that isn't certain.
             unsent = e.code in ("agent_blocked", "agent_not_ready", "agent_not_found")
-            if "wait" in params and e.code == "agent_not_found":
-                unsent = False  # the pane could have exited after submission
             return "queued" if unsent else "uncertain", e.code
         except Unanswered as e:
             return "uncertain", str(e)
@@ -890,10 +826,12 @@ class App:
             out["reason"] = "awaited"
         elif m["state"] == "queued" and m["reason"] in ("input_unverifiable", "shell_recipient"):
             out["next"] = f"nothing: it stays in the mailbox until {out['to']} runs herdr.py inbox or wait"
+        elif m["state"] == "queued" and m["reason"] == "root_unknown":
+            out["next"] = f"have {out['to']} run herdr.py whoami in its Codex session"
         elif m["state"] in ("queued", "submitting"):
             out["next"] = f"herdr.py wait {id} --delivered"
         if m["state"] == "uncertain":
-            out["next"] = "it may have been delivered: peek at the agent, and don't send it again blindly"
+            out["next"] = "check the recipient's conversation for this message ID before sending another copy"
         status = {"failed": UNREACHABLE, "uncertain": UNCERTAIN}.get(m["state"], OK)
         return out | more, status
 
@@ -949,8 +887,18 @@ class App:
             raise Fail("agent_not_found", f"no agent runs as {args.name}; see herdr.py ls", UNREACHABLE)
         lines = [x.rstrip() for x in self.herdr.screen(agent["pane_id"]).splitlines()]
         text = "\n".join([x for x in lines if x][-args.lines :])
-        return {"name": agent.get("name"), "status": agent["agent_status"],
-                "not_ready": not_ready(self.herdr, agent, self.config), "screen": text}, OK  # fmt: skip
+        if agent.get("agent") == "codex":
+            pgid, shell = self.herdr.foreground(agent["pane_id"])
+            actor = self.store.one("SELECT * FROM actors WHERE terminal=? AND pgid=? AND kind='codex'",
+                                   agent["terminal_id"], pgid)
+            reason = None if actor and self.store.has_root(actor) else "root_unknown"
+            if not pgid or not shell:
+                reason = "occupant_unknown"
+            elif pgid == shell:
+                reason = "suspended"
+        else:
+            reason = not_ready(self.herdr, agent, self.config)
+        return {"name": agent.get("name"), "status": agent["agent_status"], "not_ready": reason, "screen": text}, OK
 
     def recipient(self, me, name):
         actor = self.target(name)
@@ -960,7 +908,7 @@ class App:
         return actor
 
     def check_input(self, kind, name):
-        if not reads_input(kind, self.config):
+        if not accepts_messages(kind, self.config):
             raise Fail(
                 "input_unverifiable", f"herdr.py can't see whether a user's draft is in the input box of {kind}, so"
                 f" it types nothing into {name}", UNREACHABLE,
@@ -1138,7 +1086,10 @@ class App:
         if p is None:
             known = ", ".join(sorted(self.config["profile"]))
             raise Fail("no_such_profile", f"there is no profile {name}; there are: {known}", USAGE)
-        return p["kind"], list(p.get("args", []))
+        args = list(p.get("args", []))
+        if p["kind"] == "codex" and not args:
+            args.append("--no-daemon")
+        return p["kind"], args
 
     def cmd_spawn(self, args):
         if not NAME.fullmatch(args.name):
@@ -1161,6 +1112,8 @@ class App:
         session = str(uuid.uuid4()) if kind == "claude" else None
         if session:
             argv += ["--session-id", session, "-n", args.name]
+        elif kind == "codex" and body is not None:
+            argv += ["--", "Run herdr.py whoami to register this session and receive your first task."]
         running = self.running(me)
         with s.tx():
             self.admit(me, running, args.name)
@@ -1175,7 +1128,7 @@ class App:
         child = s.one("SELECT * FROM actors WHERE name=? AND parent IS NOT NULL AND state!='failed'"
                       " ORDER BY created DESC", args.name)
         if not child or not resumable(child):
-            if child and child["kind"] == "codex" and not child["session"]:
+            if child and child["kind"] == "codex" and not codex_root(child["session"]):
                 raise Fail("no_such_session", f"{args.name} has no recorded Codex thread ID. Run herdr.py whoami "
                            "inside the Codex session before stopping it, or spawn a new session")
             raise Fail("no_such_session", f"no session that can be resumed was spawned as {args.name}")
@@ -1263,14 +1216,21 @@ class App:
                 self.settle(task)
             else:
                 self.flush()
+        out["session_id"] = s.actor(child["id"])["session"]
+        status = OK
         if task:
-            out["task_state"] = s.message(task)["state"]
+            sent, status = self.sent(task)
+            out["task_state"] = sent["state"]
+            if "next" in sent:
+                out["next"] = sent["next"]
+            if sent.get("reason"):
+                out["task_reason"] = sent["reason"]
         if state == "ready":
-            if task and out["task_state"] == "queued":
-                out["next"] = f"herdr.py wait {task} --delivered"
-            return out, OK
+            return out, status
         out["reason"] = reason
-        out["next"] = f"ask the user to answer {args.name} in its pane" + (
+        hint = (f"have {args.name} run herdr.py whoami" if reason == "root_unknown"
+                else f"ask the user to answer {args.name} in its pane")
+        out["next"] = hint + (
             f", then herdr.py wait {task} --delivered" if task else ""
         )
         with contextlib.suppress(Exception):
@@ -1293,6 +1253,8 @@ class App:
                 return self.herdr.call("agent.start", name=args.name, kind=child["kind"], pane_id=pane, args=argv,
                                        timeout_ms=int(args.timeout * 1000))  # fmt: skip
             except HerdrError as e:
+                if e.code == "agent_not_ready":
+                    return  # a trust or approval prompt may be holding the new session
                 # The shell of a new pane may not have shown its prompt yet.
                 if e.code != "agent_pane_busy" or time.time() > end:
                     raise
@@ -1313,7 +1275,11 @@ class App:
                 if agent.get("agent") == child["kind"]:
                     pgid, shell = self.herdr.foreground(pane)
                     if pgid and shell and pgid != shell:
-                        self.store.update(child["id"], pgid=pgid)
+                        child = self.store.update(child["id"], pgid=pgid)
+                        if child["kind"] == "codex":
+                            if self.store.has_root(child):
+                                return "ready", None
+                            reason = "root_unknown"
                 if agent["agent_status"] == "blocked":
                     blocked, reason = blocked + 1, "blocked"
                     if blocked >= 5:
@@ -1321,10 +1287,12 @@ class App:
                     continue
                 blocked = 0
                 if agent.get("interactive_ready") and not agent.get("launch_pending"):
+                    if child["kind"] == "codex":
+                        if child["pgid"] and args.body is None:
+                            return "ready", None
+                        continue
                     reason = not_ready(self.herdr, agent, self.config)
-                    # Codex can show its composer while startup work continues.
-                    # The session is up and its task can wait in the mailbox.
-                    if reason in (None, "input_unverifiable", "working"):
+                    if reason in (None, "input_unverifiable"):
                         return "ready", None
         else:
             return "needs_user", reason
@@ -1483,7 +1451,7 @@ def main(argv=None, env=None):
     emit(out)
     sys.stdout.flush()
     # Deliver what couldn't be delivered before; there is no daemon for it.
-    if app and args.command in ("whoami", "name", "ls", "peek", "inbox", "show", "stop"):
+    if app and status == OK and args.command in ("whoami", "name", "ls", "peek", "inbox", "show", "stop"):
         with contextlib.suppress(Exception, KeyboardInterrupt):
             app.flush()
     if app:
