@@ -24,6 +24,13 @@ SHELL = f'{RULE}\n!\xa0\x1b[2mTry "x"\x1b[0m\n{RULE}\n  ! for shell mode'
 TRUST = f"{RULE}\n Accessing workspace:\n ❯ No, exit\n"
 
 
+# Visible ANSI rows captured from an isolated herdr 0.9.5 server.
+CODEX_SCREENS = {
+    name: "\n".join(lines)
+    for name, lines in json.loads((Path(__file__).parent / "fixtures/codex-0.172.0.json").read_text("utf-8")).items()
+}
+
+
 class FakeHerdr:
     """Answers one request per connection, as herdr does."""
 
@@ -133,7 +140,7 @@ class FakeHerdr:
         p = self.find(target)
         return {"explain": {"visible_idle": p["visible_idle"], "visible_blocker": p["agent_status"] == "blocked"}}
 
-    def agent_prompt(self, target, text):
+    def agent_prompt(self, target, text, wait=None):
         p = self.find(target)
         if p["agent_status"] == "blocked":
             raise KeyError("agent_blocked:")
@@ -150,6 +157,8 @@ class FakeHerdr:
 
 
 def started(p, kind):
+    if kind == "codex":
+        p["screen"] = CODEX_SCREENS["idle"]
     p.update(agent=kind, launch_pending=False, interactive_ready=True, agent_status="idle", pgid=p["shell"] + 1000)
 
 
@@ -823,17 +832,20 @@ class Identity(Case):
             self.assertFalse(herdr.gone(2001, 1001))
         with unittest.mock.patch.object(herdr, "exists", lambda pid, group=False: not group):
             self.assertTrue(herdr.gone(2001, 1001))
+        with unittest.mock.patch.object(os, "kill", side_effect=PermissionError()), \
+                unittest.mock.patch.object(os, "killpg", side_effect=ProcessLookupError()):
+            self.assertFalse(herdr.gone(2001, 1001))
 
 
 class OtherAgents(Case):
-    """Agents whose input box herdr.py can't read, such as Codex."""
+    """Agents whose input box herdr.py can't read, such as Antigravity."""
 
     def setUp(self):
         super().setUp()
-        self.b["agent"] = "codex"
+        self.b["agent"] = "agy"
 
     def allow(self):
-        self.config('trust_input = ["codex"]\n[profile.cx]\nkind = "codex"')
+        self.config('trust_input = ["agy"]\n[profile.other]\nkind = "agy"')
 
     def test_nothing_is_typed_into_them(self):
         for c in (["send", "bob", "-m", "x"], ["ask", "bob", "-m", "x"]):
@@ -865,20 +877,107 @@ class OtherAgents(Case):
         self.assertEqual([m["body"] for m in self.run_as(self.b, "inbox")[0]["messages"]], ["r"])
 
     def test_spawn_without_a_way_to_give_the_task(self):
-        self.config('[profile.cx]\nkind = "codex"')
-        out, code = self.run_as(self.a, "spawn", "kid", "--profile", "cx", "-m", "task")
+        self.config('[profile.other]\nkind = "agy"')
+        out, code = self.run_as(self.a, "spawn", "kid", "--profile", "other", "-m", "task")
         self.assertEqual((out["error"], code, len(self.h.panes)), ("input_unverifiable", 4, 2))
-        self.assertEqual(self.run_as(self.a, "spawn", "kid", "--profile", "cx")[0]["state"], "ready")
+        self.assertEqual(self.run_as(self.a, "spawn", "kid", "--profile", "other")[0]["state"], "ready")
 
     def test_what_cannot_be_resumed_is_not_offered(self):
         self.allow()
-        out, _ = self.run_as(self.a, "spawn", "kid", "--profile", "cx", "-m", "task")
+        out, _ = self.run_as(self.a, "spawn", "kid", "--profile", "other", "-m", "task")
         kid = next(p for p in self.h.panes.values() if p["name"] == "kid")
-        self.run_as(kid, "reply", out["task_msg"], "-m", "r", CODEX_THREAD_ID="T1")
+        self.run_as(kid, "reply", out["task_msg"], "-m", "r", ANTIGRAVITY_CONVERSATION_ID="T1")
         self.assertNotIn("next", self.run_as(self.a, "stop", "kid")[0])
         self.assertNotIn("next", self.run_as(self.a, "send", "kid", "-m", "x")[0])
         self.assertNotIn("kid", [a["name"] for a in self.run_as(self.a, "ls")[0]["agents"]])
         self.assertEqual(self.run_as(self.a, "resume", "kid")[0]["error"], "no_such_session")
+
+
+class Codex(Case):
+    def test_busy_start_keeps_the_task(self):
+        def busy_start(pane, kind):
+            started(pane, kind)
+            pane.update(agent_status="working", screen=CODEX_SCREENS["working"], visible_idle=False)
+
+        self.h.on_start = busy_start
+        out, status = self.run_as(self.a, "spawn", "kid", "--profile", "codex", "-m", "first task")
+        self.assertEqual((status, out["state"], out["task_state"]), (0, "ready", "queued"))
+        self.assertEqual(out["next"], f"herdr.py wait {out['task_msg']} --delivered")
+        self.assertFalse(self.h.prompts)
+
+    def test_backlog_does_not_steer_the_turn_it_just_started(self):
+        self.b.update(agent="codex", screen=CODEX_SCREENS["shell"])
+        for body in ("first", "second"):
+            self.run_as(self.a, "send", "bob", "-m", body)
+        prompt = self.h.agent_prompt
+
+        def start_turn(target, text, wait=None):
+            result = prompt(target, text)
+            if wait and "working" in wait["until"]:
+                self.b.update(agent_status="working", screen=CODEX_SCREENS["working"])
+            return result
+
+        self.h.agent_prompt = start_turn
+        self.b["screen"] = CODEX_SCREENS["idle"]
+        self.flush()
+        self.assertEqual([text.splitlines()[2] for _, text in self.h.prompts], ["first"])
+        self.b.update(agent_status="done", screen=CODEX_SCREENS["idle"])
+        self.flush()
+        self.assertEqual([text.splitlines()[2] for _, text in self.h.prompts], ["first", "second"])
+
+    def test_send_retries_at_an_empty_idle_composer(self):
+        self.b.update(agent="codex", screen=CODEX_SCREENS["working"], agent_status="working", visible_idle=False)
+        out, status = self.run_as(self.a, "send", "bob", "-m", "line one\nline two")
+        self.assertEqual((out["state"], out["reason"], status), ("queued", "working", 0))
+        self.config('trust_input = ["codex"]')
+        for screen, reason in [("working-draft", "draft"), ("shell", "shell_mode"), ("trust", "input_box_not_found")]:
+            self.b["screen"] = CODEX_SCREENS[screen]
+            self.flush()
+            self.assertEqual(self.run_as(self.a, "show", out["id"])[0]["reason"], reason)
+        self.assertEqual(self.h.prompts, [])
+        self.b.update(screen=CODEX_SCREENS["idle"], agent_status="idle", visible_idle=True)
+        self.run_as(self.a, "wait", out["id"], "--delivered", "--timeout", "2")
+        self.assertEqual(len(self.h.prompts), 1)
+        self.assertIn("line one\nline two", self.h.prompts[0][1])
+
+    def test_restores_the_recorded_thread_and_queued_messages(self):
+        out, status = self.run_as(self.a, "spawn", "kid", "--profile", "codex", "--cwd", self.dir, "-m", "task")
+        self.assertEqual((out["task_state"], out["session_id"], status), ("submitted", None, 0))
+        kid = self.h.panes[out["pane"]]
+        self.assertEqual(self.run_as(kid, "whoami", CODEX_THREAD_ID="T1")[0]["spawned_by"], "alice")
+        kid["agent_session"] = {"kind": "path", "value": "/a/rollout.jsonl"}
+        kid["screen"] = CODEX_SCREENS["shell"]
+        queued, _ = self.run_as(self.a, "send", "kid", "-m", "after resume")
+        self.assertEqual(self.run_as(self.a, "stop", "kid")[0]["next"], "herdr.py resume kid")
+        again, status = self.run_as(self.a, "resume", "kid")
+        self.assertEqual((again["state"], again["session_id"], status), ("ready", "T1", 0))
+        self.assertIn(queued["id"], self.h.prompts[-1][1])
+        self.assertEqual(self.h.prompts[-1][0], again["pane"])
+        argv = [p["args"] for m, p in self.h.calls if m == "agent.start"]
+        self.assertEqual(argv[1], argv[0] + ["resume", "T1"])
+        self.assertEqual(herdr.PROTOCOL, json.loads(argv[0][1].removeprefix("developer_instructions=")))
+
+    def test_never_guesses_a_missing_thread(self):
+        old, _ = self.run_as(self.a, "spawn", "kid", "--profile", "codex")
+        self.run_as(self.h.panes[old["pane"]], "whoami", CODEX_THREAD_ID="older-thread")
+        self.run_as(self.a, "stop", "kid")
+        self.run_as(self.a, "spawn", "kid", "--profile", "codex")
+        self.assertNotIn("next", self.run_as(self.a, "stop", "kid")[0])
+        self.assertEqual(self.run_as(self.a, "resume", "kid")[0]["error"], "no_such_session")
+        self.assertNotIn("kid", [a["name"] for a in self.run_as(self.a, "ls")[0]["agents"]])
+
+    def test_sandbox_diagnostic(self):
+        env = self.env(self.a, CODEX_SANDBOX="seatbelt")
+        app = herdr.App(env)
+        self.addCleanup(app.store.db.close)
+        with unittest.mock.patch("socket.socket.connect", side_effect=PermissionError("denied")):
+            with self.assertRaisesRegex(herdr.Fail, "Codex sandbox"):
+                app.me()
+        out = io.StringIO()
+        with unittest.mock.patch.object(herdr, "Store", side_effect=PermissionError("mailbox denied")):
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(herdr.main(["whoami"], env), 1)
+        self.assertIn("Codex sandbox", json.loads(out.getvalue())["message"])
 
 
 class Waiters(Case):
@@ -958,6 +1057,25 @@ class Waiters(Case):
 
 
 class Box(unittest.TestCase):
+    def test_codex_ansi_captures(self):
+        reasons = {
+            "idle": None, "narrow": None, "narrow-after": None, "working": None, "shell": "shell_mode",
+            "draft": "draft", "working-draft": "draft", "multiline": "draft", "whitespace": "draft",
+            "trust": "input_box_not_found", "approval": "input_box_not_found", "update": "input_box_not_found",
+        }
+        self.assertEqual(reasons.keys(), CODEX_SCREENS.keys())
+        for screen, reason in reasons.items():
+            with self.subTest(screen=screen):
+                self.assertEqual(herdr.codex_box_problem(CODEX_SCREENS[screen]), reason)
+
+    def test_codex_requires_a_live_composer_and_known_footer(self):
+        idle = CODEX_SCREENS["idle"]
+        for changed in (herdr.SGR.sub("", idle), idle + "\n  Enter to confirm",
+                        idle.replace("Ask Codex to do anything", "Unknown text")):
+            self.assertEqual(herdr.codex_box_problem(changed), "input_box_not_found")
+        mimic = idle.replace("\x1b[2mAsk Codex", "Ask Codex")
+        self.assertEqual(herdr.codex_box_problem(mimic), "draft")
+
     def test_dim_color_codes(self):
         ok = f"{RULE}\n\x1b[38;5;2m❯\x1b[39m\xa0\x1b[2;38;2;1;2;3mghost\x1b[22m\n{RULE}"
         self.assertIsNone(herdr.claude_box_problem(ok))

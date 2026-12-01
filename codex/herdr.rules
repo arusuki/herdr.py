@@ -1,0 +1,5 @@
+prefix_rule(
+    pattern=["herdr.py", ["send", "reply", "ask", "wait", "inbox", "show", "ls", "whoami", "peek"]],
+    decision="allow",
+)
+prefix_rule(pattern=["herdr.py", ["spawn", "resume", "stop"]], decision="prompt")

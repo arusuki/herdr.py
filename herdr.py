@@ -7,6 +7,7 @@ Every command prints one line of JSON. Exit status: 0 done, 1 error, 2 usage,
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -60,7 +61,11 @@ DEFAULT_CONFIG = {
             "kind": "claude",
             "args": ["--allowedTools", ",".join(f"Bash(herdr.py {c}:*)" for c in MESSAGING),
                      "--append-system-prompt", PROTOCOL],
-        }
+        },
+        "codex": {
+            "kind": "codex",
+            "args": ["-c", "developer_instructions=" + json.dumps(PROTOCOL)],
+        },
     },
 }  # fmt: skip
 
@@ -102,9 +107,20 @@ def socket_path(env):
     return str(base / "herdr.sock")
 
 
+def sandbox_hint(env, error):
+    if not (env.get("CODEX_SANDBOX") or env.get("CODEX_THREAD_ID")):
+        return ""
+    denied = isinstance(error, PermissionError) or getattr(error, "errno", None) == errno.EROFS
+    sqlite_code = getattr(error, "sqlite_errorcode", 0) & 0xff
+    if denied or sqlite_code in (sqlite3.SQLITE_READONLY, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_PERM):
+        return " (the Codex sandbox may deny access. See the messaging rules in README.md)"
+    return ""
+
+
 class Herdr:
-    def __init__(self, path):
+    def __init__(self, path, env=None):
         self.path = path
+        self.env = os.environ if env is None else env
 
     def call(self, method, timeout=10, **params):
         # herdr answers one request per connection, then closes it.
@@ -113,7 +129,7 @@ class Herdr:
             try:
                 sock.connect(self.path)
             except OSError as e:
-                raise Fail("herdr_unreachable", f"can't connect to {self.path}: {e}") from e
+                raise Fail("herdr_unreachable", f"can't connect to {self.path}: {e}{sandbox_hint(self.env, e)}") from e
             request = {"id": "herdr.py", "method": method, "params": params}
             try:
                 sock.sendall(json.dumps(request).encode() + b"\n")
@@ -161,12 +177,13 @@ class Herdr:
 
 
 def exists(pid, group=False):
+    """True if signal 0 succeeds, False for ESRCH, None if the probe is denied."""
     try:
         (os.killpg if group else os.kill)(pid, 0)
     except ProcessLookupError:
         return False
-    except OSError:  # it belongs to another user
-        pass
+    except OSError:  # e.g. a sandbox denies the signal probe
+        return None
     return True
 
 
@@ -176,7 +193,7 @@ def gone(pgid, shell):
     `shell` is the shell of a pane that is open, so if that can't be seen
     either, this process is in a sandbox that hides processes.
     """
-    return bool(pgid and shell and exists(shell)) and not exists(pgid, group=True)
+    return bool(pgid and shell and exists(shell)) and exists(pgid, group=True) is False
 
 
 # --- Is it safe to type into an agent? --------------------------------------
@@ -227,13 +244,44 @@ def claude_box_problem(screen):
     return "draft" if any(not dim for _, dim in box[1:]) else None
 
 
+CODEX_FOOTER = re.compile(r"  ← +for agents(?: · \? +for shortcuts)?(?: +⚠ \d+ warnings? · f2 +to view)?")
+
+
+def codex_box_problem(screen):
+    """Recognize the live composer in herdr's visible ANSI snapshot of Codex.
+
+    The transcript dims its prompt marker and menus reverse theirs. In the
+    composer a bare marker can be a whitespace-only or multiline draft.
+    """
+    lines = screen.splitlines()
+    for i in reversed(range(len(lines))):
+        marker = re.match(r"\x1b\[0m\x1b\[1m([›!])", lines[i])
+        if not marker:
+            continue
+        if marker[1] == "!":
+            return "shell_mode"
+        cells = [(c, dim) for c, dim in styled(lines[i])[1:] if not c.isspace()]
+        if not cells or not all(dim for _, dim in cells):
+            return "draft"
+        if SGR.sub("", lines[i]).rstrip() != "› Ask Codex to do anything":
+            return "input_box_not_found"
+        # An empty composer has a spacer, an optional (possibly wrapped)
+        # status line and the keyboard hints at the bottom of the pane.
+        below = [SGR.sub("", line).rstrip() for line in lines[i + 1:]]
+        if (len(below) >= 2 and not below[0] and CODEX_FOOTER.fullmatch(below[-1])
+                and all(re.fullmatch(r"  \S.*", row) for row in below[1:-1])):
+            return None
+        break
+    return "input_box_not_found"
+
+
 def reads_input(kind, config):
     """Whether messages may be typed into agents of this kind at all.
 
     In others a draft or a shell mode can't be seen, so a message could submit
     the one or run in the other, unless the user accepts that.
     """
-    return kind == "claude" or kind in config["trust_input"]
+    return kind in ("claude", "codex") or kind in config["trust_input"]
 
 
 def not_ready(herdr, agent, config):
@@ -256,6 +304,10 @@ def not_ready(herdr, agent, config):
         return "screen_not_recognized"
     if agent.get("agent") == "claude":
         return claude_box_problem(herdr.screen(agent["pane_id"], ansi=True))
+    if agent.get("agent") == "codex":
+        problem = codex_box_problem(herdr.screen(agent["pane_id"], ansi=True))
+        # agent.prompt submits with Enter, which steers Codex's active turn.
+        return problem or ("working" if status == "working" or explain.get("visible_working") else None)
     return None if reads_input(agent.get("agent"), config) else "input_unverifiable"
 
 
@@ -433,14 +485,30 @@ def envelope(message, sender):
 
 
 def resumable(actor):
-    return bool(actor["parent"] and actor["session"] and actor["kind"] == "claude")
+    session = actor["session"]
+    if not actor["parent"] or not session:
+        return False
+    # Older mailboxes may contain a rollout path reported by herdr. Passing a
+    # path or an option like --last to Codex would not identify this thread.
+    if actor["kind"] == "codex" and ("/" in session or session.startswith("-")):
+        return False
+    return actor["kind"] in ("claude", "codex")
+
+
+def reported_session(agent):
+    ref = agent.get("agent_session") or {}
+    # Codex resumes by thread ID. A path to a rollout is a different kind of
+    # reference and must never overwrite the thread ID learned by whoami.
+    if agent.get("agent") == "codex" and ref.get("kind") != "id":
+        return None
+    return ref.get("value")
 
 
 class App:
     def __init__(self, env=None):
         self.env = os.environ if env is None else env
         path = os.path.realpath(socket_path(self.env))
-        self.herdr = Herdr(path)
+        self.herdr = Herdr(path, self.env)
         self.config = self.load_config()
         state = Path(self.env.get("XDG_STATE_HOME") or Path.home() / ".local/state")
         key = hashlib.sha256(path.encode()).hexdigest()[:16]
@@ -559,7 +627,7 @@ class App:
         behind = not any(a["pgid"] == pgid for a in known) and any(not gone(a["pgid"], shell) for a in known)
         if pgid == shell or behind:
             raise Fail("agent_suspended", f"{name} isn't in its pane's foreground", UNREACHABLE)
-        session = (agent.get("agent_session") or {}).get("value")
+        session = reported_session(agent)
         return self.identify(agent, pgid, shell, agent["agent"], agent.get("name"), session)
 
     def label(self, id):
@@ -587,7 +655,7 @@ class App:
             return None, "occupant_unknown"
         if actor["pgid"] is None and pgid != shell:
             with self.store.tx():
-                session = (agent.get("agent_session") or {}).get("value")
+                session = reported_session(agent)
                 row = self.unseen(actor["terminal"], agent["agent"], agent.get("name"), session)
                 if row and row["id"] == actor["id"]:
                     actor = self.store.update(actor["id"], pgid=pgid)
@@ -614,7 +682,7 @@ class App:
                 text = envelope(message, s.actor(message["sender"]))
                 # Whatever happens from here on, it may have been typed.
                 state, reason = "uncertain", "interrupted"
-                state, reason = self.submit(agent["pane_id"], text)
+                state, reason = self.submit(agent, text)
         except Fail as e:
             reason = e.code
             raise
@@ -623,12 +691,19 @@ class App:
         finally:
             s.move(id, "submitting", state, reason, via="prompt" if state == "submitted" else None)
 
-    def submit(self, pane, text):
+    def submit(self, agent, text):
+        params = {"target": agent["pane_id"], "text": text}
+        if agent.get("agent") == "codex":
+            # Keep the recipient's submission lock until herdr observes a turn
+            # start. Otherwise a second sender can still see the old idle screen.
+            params["wait"] = {"until": ["working", "blocked", "done", "idle"], "timeout_ms": 6000}
         try:
-            self.herdr.call("agent.prompt", timeout=PROMPT_TIMEOUT_S, target=pane, text=text)
+            self.herdr.call("agent.prompt", timeout=PROMPT_TIMEOUT_S, **params)
         except HerdrError as e:
             # These say that herdr typed nothing; of others that isn't certain.
             unsent = e.code in ("agent_blocked", "agent_not_ready", "agent_not_found")
+            if "wait" in params and e.code == "agent_not_found":
+                unsent = False  # the pane could have exited after submission
             return "queued" if unsent else "uncertain", e.code
         except Unanswered as e:
             return "uncertain", str(e)
@@ -753,10 +828,14 @@ class App:
                 row["spawned_by"] = self.label(actor["parent"])
                 mine.add(actor["id"])
             out.append(row)
-        rows = self.store.all("SELECT * FROM actors WHERE parent IS NOT NULL AND session IS NOT NULL")
+        rows = self.store.all("SELECT * FROM actors WHERE parent IS NOT NULL AND state!='failed' ORDER BY created DESC")
+        seen = {a["name"] for a in out}
         for a in rows:
+            if a["name"] in seen:
+                continue
+            seen.add(a["name"])
             starting = a["state"] == "starting" and a["since"] > time.time() - START_S
-            if a["id"] not in mine and resumable(a) and a["state"] != "failed" and not starting:
+            if a["id"] not in mine and resumable(a) and not starting:
                 out.append({"name": a["name"], "kind": a["kind"], "status": "stopped", "cwd": a["cwd"],
                             "next": f"herdr.py resume {a['name']}"})  # fmt: skip
         return {"agents": out}, OK
@@ -990,18 +1069,25 @@ class App:
 
     def cmd_resume(self, args):
         me, s = self.me(), self.store
-        child = s.one(
-            "SELECT * FROM actors WHERE name=? AND parent IS NOT NULL AND session IS NOT NULL"
-            " AND kind='claude' AND state!='failed' ORDER BY created DESC", args.name)  # fmt: skip
-        if not child:
+        child = s.one("SELECT * FROM actors WHERE name=? AND parent IS NOT NULL AND state!='failed'"
+                      " ORDER BY created DESC", args.name)
+        if not child or not resumable(child):
+            if child and child["kind"] == "codex" and not child["session"]:
+                raise Fail("no_such_session", f"{args.name} has no recorded Codex thread ID. Run herdr.py whoami "
+                           "inside the Codex session before stopping it, or spawn a new session")
             raise Fail("no_such_session", f"no session that can be resumed was spawned as {args.name}")
         for a in self.herdr.agents():
             here = a["terminal_id"] == child["terminal"] and self.occupies(child, a)
-            restored = (a.get("agent_session") or {}).get("value") == child["session"]
+            restored = a.get("agent") == child["kind"] and reported_session(a) == child["session"]
             if here or restored or a.get("name") == args.name:
                 raise Fail("already_running", f"{args.name} still runs, in pane {a['pane_id']}")
-        _, argv = self.profile(child["profile"] or "default")
-        argv += ["--resume", child["session"], "-n", args.name]
+        kind, argv = self.profile(child["profile"] or "default")
+        if kind != child["kind"]:
+            raise Fail("bad_config", f"profile {child['profile']} must still launch {child['kind']} to resume this session")
+        if kind == "codex":
+            argv += ["resume", child["session"]]
+        else:
+            argv += ["--resume", child["session"], "-n", args.name]
         if not os.path.isdir(child["cwd"]):
             raise Fail("no_such_directory", child["cwd"])
         running = self.running(me)
@@ -1077,6 +1163,8 @@ class App:
         if task:
             out["task_state"] = s.message(task)["state"]
         if state == "ready":
+            if task and out["task_state"] == "queued":
+                out["next"] = f"herdr.py wait {task} --delivered"
             return out, OK
         out["reason"] = reason
         out["next"] = f"ask the user to answer {args.name} in its pane" + (
@@ -1131,7 +1219,9 @@ class App:
                 blocked = 0
                 if agent.get("interactive_ready") and not agent.get("launch_pending"):
                     reason = not_ready(self.herdr, agent, self.config)
-                    if reason in (None, "input_unverifiable"):
+                    # Codex can show its composer while startup work continues.
+                    # The session is up and its task can wait in the mailbox.
+                    if reason in (None, "input_unverifiable", "working"):
                         return "ready", None
         else:
             return "needs_user", reason
@@ -1283,7 +1373,8 @@ def main(argv=None, env=None):
     except Unanswered as e:  # what may have been typed doesn't end here
         out, status = {"error": "herdr_unanswered", "message": str(e)}, ERROR
     except (sqlite3.Error, OSError) as e:
-        out, status = {"error": "mailbox", "message": str(e)}, ERROR
+        hint = sandbox_hint(os.environ if env is None else env, e)
+        out, status = {"error": "mailbox", "message": str(e) + hint}, ERROR
     except (Exception, KeyboardInterrupt) as e:
         out, status = {"error": "internal", "message": f"{type(e).__name__}: {e}"}, ERROR
     emit(out)
