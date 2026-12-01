@@ -2,8 +2,16 @@ from lab import *
 import sqlite3
 # Run against a pinned, real Codex CLI and herdr. Responses are scripted locally.
 def ready(p):
-    until(lambda:call('agent.get',target=p)['agent']['agent_status'] in ('idle','done')
-          and 'Ask Codex to do anything' in screen(p) and 'esc to interrupt' not in screen(p),30)
+    def idle():
+        text=screen(p)
+        if 'Hooks need review' in text and '1 hook is new or changed' in text:
+            print('Trusting the one installed herdr SessionStart hook',flush=True)
+            key('down',p);key('enter',p);time.sleep(.7);return False
+        return ('Ask Codex to do anything' in text and 'esc to interrupt' not in text and
+                call('agent.get',target=p)['agent']['agent_status'] in ('idle','done'))
+    try:until(idle,25)
+    except TimeoutError:
+        print('readiness screen',screen(p).strip()[-1500:],'agents',call('agent.list'),flush=True);raise
 def host(cmd):
     path=root/(uuid.uuid4().hex[:9]+'.out')
     cli('pane','run',parent,cmd+' > '+str(path))
@@ -45,11 +53,7 @@ try:
     r=cli('integration','install','codex')
     print('$ herdr integration install codex\n',r.stdout,r.stderr,flush=True);assert r.returncode==0
     p=call('tab.create',workspace_id='w1',cwd=str(project),focus=False)['root_pane']['pane_id']
-    time.sleep(.4);cli('pane','run',p,'codex --no-daemon')
-    until(lambda:'Hooks need review' in screen(p) or 'Ask Codex to do anything' in screen(p))
-    if 'Hooks need review' in screen(p):
-        assert '1 hook is new or changed' in screen(p)
-        key('down',p);key('enter',p)
+    time.sleep(.4);cli('agent','start','recipient','--kind','codex','--pane',p,'--timeout','3500','--','--no-daemon')
     ready(p)
     who=rpc_prompt(p,'herdr.py whoami'); rid=who['session_id'];ready(p)
     paste('draft for the queue probe',p);until(lambda:'draft for the queue probe' in screen(p))

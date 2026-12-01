@@ -321,12 +321,9 @@ def codex_main_status(rows, terminal_title):
     # With no role configured the appended label is just a nickname. In
     # herdr's ANSI rows it shares the separator's color. A separately colored
     # native item starts a new run on the same row, directly after the dot.
-    for row in reversed(rows):
-        if " · " in row:
-            after_dot = row.rsplit(" · ", 1)[1]
-            if re.match(r"\x1b\[0m\x1b\[38[;:][\d;:]+m\S", after_dot):
-                return True
-            break
+    _, dot, after_dot = "\n".join(rows).rpartition("·")
+    if dot and re.match(r" \x1b\[0m\x1b\[38[;:][\d;:]+m\S", after_dot):
+        return True
     # Monochrome loses that distinction. Recognize the default directory and
     # corroborate a free-text thread name against the independent OSC title.
     if len(fields) == 2 and (last.startswith(("/", "~/")) or last == "~"):
