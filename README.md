@@ -4,9 +4,7 @@ Lets coding agents in [herdr](https://herdr.dev) panes message each other and
 start sessions. One file, Python 3.11+, no dependencies, Linux and macOS.
 
 ```sh
-mkdir -p "$HOME/.local/bin"
-installed=$(mktemp "$HOME/.local/bin/.herdr.XXXXXX")
-install -m 755 herdr.py "$installed" && mv -f "$installed" "$HOME/.local/bin/herdr.py"
+sh install.sh
 ```
 
 ```text
@@ -64,7 +62,18 @@ Replacing the directory entry also replaces a symlink left by an older install.
 The script uses Python isolated mode to keep workspace modules and user Python
 paths out of its imports.
 
-From this checkout, install the rules before starting Codex.
+Before installing the rules, use a trusted Python 3.11+ interpreter to check the
+PATH the receiving shell will use. Run the check from this checkout and pass
+the workspace, worktrees and any other agent-writable roots as arguments.
+It checks the installed copy, its shebang and both command lookups, including
+writable directories earlier on PATH that could acquire an executable later.
+Repeat the check if the shell activates a virtual environment or changes PATH.
+
+```sh
+/absolute/path/to/python3 -I codex/check_install.py /path/to/workspace
+```
+
+Install the rules before starting Codex.
 
 ```sh
 mkdir -p "${CODEX_HOME:-$HOME/.codex}/rules"
@@ -205,4 +214,12 @@ also need `trust_idle`. Messaging is local to one herdr server.
 
 ```sh
 python3 -m unittest discover tests      # against a fake herdr
+```
+
+With Codex CLI 0.172.0 installed, include the real workspace sandbox and shell
+tool in the install regression. It uses a disposable home, the shipped rules,
+a local model fixture and a test mailbox. Run on either Linux or macOS.
+
+```sh
+HERDR_TEST_CODEX=codex python3 -m unittest discover -s tests -p test_codex_install.py
 ```
