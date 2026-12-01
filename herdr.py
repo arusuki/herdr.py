@@ -263,11 +263,34 @@ def claude_box_problem(screen):
 CODEX_NAV = re.compile(r"  (?:← +for agents(?: · \? +for shortcuts)?|\? +for shortcuts)")
 CODEX_INDICATOR = re.compile(
     r"Plan mode(?: \((?:shift\+tab|⇧tab) to cycle\))?|(?:100|[1-9]?\d)% context left|IDE(?: context)?"
-    r"|[\w-]+ \[[\w-]+\]|Vim: Insert|⚠ \d+ warnings?(?: · f2 +to view)?"
+    r"|Main \[default\]|Vim: Insert|⚠ \d+ warnings?(?: · f2 +to view)?"
     r"|(?:Pursuing goal|Goal achieved|Goal unmet)(?: \([^()]+\))?"
     r"|Goal abandoned|Goal (?:paused|stalled|hit usage limits) \(/goal resume\)"
 )
-CODEX_ACTIVITY = re.compile(r"^\s*[•◦⠁-⣿] .+\([^()]*[•·] esc to interrupt\)\s*$")
+CODEX_CLOCK = r"\((?:\d+h )?(?:\d+m )?\d+s"
+CODEX_ACTIVITY = re.compile(r"(?![›»!])\S.* " + CODEX_CLOCK + r" [•·] [^()]+ to interrupt\)(?: · .*)?")
+CODEX_SHORT_ACTIVITY = re.compile(
+    r"(?![›»!])\S.* (?P<clock>" + CODEX_CLOCK + r")(?:\)(?: · .*)?|(?: [•·] [^()]*)?…)"
+)
+
+
+def codex_working(lines, plain, prompt):
+    if any(CODEX_ACTIVITY.fullmatch(row) for row in plain[:prompt]):
+        return True
+    # A bare elapsed time or a clipped hint is weaker evidence. Check the dim
+    # clock in the live status slot, just above the composer's spacer rows.
+    i = prompt - 1
+    while i >= 0 and not plain[i]:
+        i -= 1
+    if prompt - i > 3:
+        return False
+    while i >= 0 and plain[i].startswith(("  └ ", "    ")):
+        i -= 1
+    match = CODEX_SHORT_ACTIVITY.fullmatch(plain[i]) if i >= 0 else None
+    if not match:
+        return False
+    start, end = match.span("clock")
+    return all(style & DIM for _, style in styled(lines[i])[start:end])
 
 
 def codex_footer(line):
@@ -284,7 +307,43 @@ def codex_footer(line):
     return all(CODEX_INDICATOR.fullmatch(label) for label in re.split(r" · (?!f2 +to view)", rest))
 
 
-def codex_box_problem(screen):
+def codex_main_status(rows, terminal_title):
+    """Codex appends the viewed agent to the native status line when browsing subagents."""
+    if not rows:  # With status disabled the label is in the navigation footer.
+        return True
+    status = " ".join(SGR.sub("", row).strip() for row in rows)
+    fields = status.split(" · ")
+    last = fields[-1]
+    if last == "Main [default]":
+        return True
+    if re.fullmatch(r"(?:.+ )?\[[^\]]+\]", last) or last == "Agent":
+        return False
+    # With no role configured the appended label is just a nickname. In
+    # herdr's ANSI rows it shares the separator's color. A separately colored
+    # native item starts a new run on the same row, directly after the dot.
+    for row in reversed(rows):
+        if " · " in row:
+            after_dot = row.rsplit(" · ", 1)[1]
+            if re.match(r"\x1b\[0m\x1b\[38[;:][\d;:]+m\S", after_dot):
+                return True
+            break
+    # Monochrome loses that distinction. Recognize the default directory and
+    # corroborate a free-text thread name against the independent OSC title.
+    if len(fields) == 2 and (last.startswith(("/", "~/")) or last == "~"):
+        return True
+    title, separator, _ = (terminal_title or "").rpartition(" | ")
+    if not separator or len(fields) != 3:
+        return False
+    if title == last:
+        return True
+    for short, other in ((title, last), (last, title)):
+        for ellipsis in ("…", "..."):
+            if short.endswith(ellipsis) and (prefix := short[:-len(ellipsis)]) and other.startswith(prefix):
+                return True
+    return False
+
+
+def codex_box_problem(screen, terminal_title=None):
     """Why this visible Codex composer cannot receive a new turn."""
     lines = screen.splitlines()
     plain = [SGR.sub("", line).rstrip() for line in lines]
@@ -310,8 +369,10 @@ def codex_box_problem(screen):
         if (len(below) < 2 or below[0] or not codex_footer(below[-1])
                 or not all(re.fullmatch(r"  \S.*", row) for row in below[1:-1])):
             break
-        if any(CODEX_ACTIVITY.fullmatch(line) for line in plain[:i]):
+        if codex_working(lines, plain, i):
             return "working"
+        if not codex_main_status(lines[i + 2:-1], terminal_title):
+            return "thread_unverified"
         return None
     return "input_box_not_found"
 
@@ -346,7 +407,7 @@ def not_ready(herdr, agent, config):
     if agent.get("agent") == "claude":
         return claude_box_problem(herdr.screen(agent["pane_id"], ansi=True))
     if agent.get("agent") == "codex":
-        problem = codex_box_problem(herdr.screen(agent["pane_id"], ansi=True))
+        problem = codex_box_problem(herdr.screen(agent["pane_id"], ansi=True), agent.get("terminal_title_stripped"))
         # agent.prompt submits with Enter, which steers Codex's active turn.
         return problem or ("working" if status == "working" or explain.get("visible_working") else None)
     return None if reads_input(agent.get("agent"), config) else "input_unverifiable"
@@ -612,7 +673,7 @@ class App:
                 return name
         return None
 
-    def identify(self, pane, pgid, shell, kind, name, session):
+    def identify(self, pane, pgid, shell, kind, name, session, *, record_session=True):
         """The actor that is this process in this pane's terminal."""
         s, terminal = self.store, pane["terminal_id"]
         with s.tx():
@@ -627,12 +688,13 @@ class App:
                     row = None
             if not row:
                 cwd = pane.get("foreground_cwd") or pane.get("cwd")
-                return s.add_actor(name=name, kind=kind, terminal=terminal, pgid=pgid, session=session, cwd=cwd)
+                return s.add_actor(name=name, kind=kind, terminal=terminal, pgid=pgid,
+                                   session=session if record_session else None, cwd=cwd)
             fields = {"terminal": terminal, "pgid": pgid, "name": name or row["name"]}
             # `starting` ends when the start does.
             if row["state"] != "starting" or row["since"] < time.time() - START_S:
                 fields["state"] = "live"
-            if session:
+            if session and record_session:
                 fields["session"] = session
             return s.update(row["id"], **fields)
 
@@ -668,9 +730,10 @@ class App:
         behind = not any(a["pgid"] == pgid for a in known) and any(not gone(a["pgid"], shell) for a in known)
         if pgid == shell or behind:
             raise Fail("agent_suspended", f"{name} isn't in its pane's foreground", UNREACHABLE)
-        # Only a command from Codex knows which root owns the running thread.
-        session = None if agent["agent"] == "codex" else reported_session(agent)
-        return self.identify(agent, pgid, shell, agent["agent"], agent.get("name"), session)
+        # A SessionStart report can locate an existing root's mailbox after a
+        # manual resume. Only CODEX_SESSION_ID from the agent can record a root.
+        return self.identify(agent, pgid, shell, agent["agent"], agent.get("name"), reported_session(agent),
+                             record_session=agent["agent"] != "codex")
 
     def label(self, id):
         actor = self.store.actor(id)
