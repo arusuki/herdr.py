@@ -60,6 +60,7 @@ class Install(unittest.TestCase):
         self.installed = self.home / ".local/bin/herdr.py"
         self.installed.parent.mkdir(parents=True)
         self.installed.symlink_to(self.source)
+        self.codex = self.installed.with_name("codex")
         self.env = {"HOME": str(self.home), "PATH": os.pathsep.join(
             [str(self.installed.parent), str(Path(sys.executable).parent), os.defpath])}
 
@@ -72,6 +73,7 @@ class Install(unittest.TestCase):
                               cwd=self.project, env=env, capture_output=True, text=True)
 
     def test_reinstall_replaces_link_and_isolates_imports(self):
+        self.codex.symlink_to(sys.executable)  # executable stand-in for the PATH check
         self.assertNotEqual(self.preflight().returncode, 0)
         self.install()
         check = self.preflight()
@@ -86,6 +88,7 @@ class Install(unittest.TestCase):
 
     def test_lookup_checks_writable_directories_and_symlink_chains(self):
         self.install()
+        self.codex.symlink_to(sys.executable)
         venv = self.project / ".venv/bin"
         venv.mkdir(parents=True)
         for name in (None, "herdr.py", "python3"):
@@ -101,6 +104,9 @@ class Install(unittest.TestCase):
         link = venv / "interpreter"
         link.symlink_to(sys.executable)
         (alias / "python3").symlink_to(link)
+        self.assertIn("writable root", self.preflight(alias).stderr)
+        (alias / "python3").unlink()
+        (alias / "codex").symlink_to(link)
         self.assertIn("writable root", self.preflight(alias).stderr)
 
     @unittest.skipUnless(os.environ.get("HERDR_TEST_CODEX"), "set HERDR_TEST_CODEX for the real sandbox")

@@ -55,8 +55,8 @@ ending your turn to `ask`; the reply arrives as a new prompt.
 ### Codex CLI
 
 Messaging rules can run the installed program outside the Codex sandbox. Use
-the copy installed above. Keep the script, its directory, the rules, the Python
-interpreter and its lookup path outside every agent-writable root. Put trusted
+the copy installed above. Keep the script, its directory, the rules, Python,
+the Codex CLI and their runtimes outside every agent-writable root. Put trusted
 bin directories first on PATH.
 Replacing the directory entry also replaces a symlink left by an older install.
 The script uses Python isolated mode to keep workspace modules and user Python
@@ -65,8 +65,9 @@ paths out of its imports.
 Before installing the rules, use a trusted Python 3.11+ interpreter to check the
 PATH the receiving shell will use. Run the check from this checkout and pass
 the workspace, worktrees and any other agent-writable roots as arguments.
-It checks the installed copy, its shebang and both command lookups, including
-writable directories earlier on PATH that could acquire an executable later.
+It checks the installed copy, its shebang and the PATH lookups for `herdr.py`,
+`python3` and `codex`, including earlier directories where a writable copy
+could take precedence.
 Repeat the check if the shell activates a virtual environment or changes PATH.
 
 ```sh
@@ -86,26 +87,22 @@ resolves first and start the session.
 ```sh
 command -v herdr.py  # should print the protected installation path
 command -v python3   # should resolve to a trusted interpreter
+command -v codex     # trusted CLI with the queue subcommand (tested with 0.172.0)
 herdr.py spawn reviewer --profile codex -m "Review the current diff"
 ```
 
 For project-only permissions, use the trusted project's `.codex/rules/`
 directory when Codex protects that directory from agent writes.
 
-The built-in `codex` profile supplies the messaging protocol through Codex's
-`developer_instructions` setting. If you already set that field, put the
-protocol shown above in your `AGENTS.md` and define `[profile.codex]` with
-`kind = "codex"` and `args = ["--no-daemon", "--disable", "tui_extensions_statusline"]`.
-The built-in profile also uses these flags. They select the embedded app server
-and disable custom status providers for that session. A provider can draw the
-same status line in both the root and a subagent.
-
-For a pane you start yourself, use the same `AGENTS.md` instructions and run
-`codex --no-daemon --disable tui_extensions_statusline`. To resume, append
-`resume ID`. Local model, profile and directory options can follow the startup
-flags. herdr.py checks the receiving process's arguments before relying on
-native status items. With an unrecognized launch it requires an explicit
-`Main [default]` in the navigation footer.
+The built-in `codex` profile supplies the messaging protocol through
+`-c developer_instructions=…`. This also keeps the Codex shell tools in the
+pane's environment so they can identify their herdr mailbox. For a manually
+started pane, put the protocol above in the project's `AGENTS.md` and start
+`codex --no-daemon` (or `codex --no-daemon resume ID`). With a shared daemon
+started outside herdr, shell tools can report `not_in_herdr`. Senders and
+receivers must use the same local Codex home. To keep your own
+`developer_instructions` when spawning, use the project protocol and set
+`kind = "codex"` and `args = ["--no-daemon"]` in your herdr profile.
 
 With `workspace-write`, both macOS and Linux can deny writes to the mailbox
 outside the workspace and connections to herdr's Unix socket. The supplied
@@ -117,37 +114,24 @@ socket and state directory. [Codex rules](https://developers.openai.com/codex/ru
 Use `-f FILE` with a simple workspace filename for long replies or text that
 needs shell quoting. This keeps the command itself a literal match for the rule.
 
-herdr.py records the root ID from `CODEX_SESSION_ID` when Codex runs a messaging
-command. A subagent shares that root. After switching root conversations in the
-pane, run `herdr.py whoami` there to update which conversation will be resumed.
-A spawned session with a known ID can be stopped and resumed by name. Have
-Codex run `herdr.py whoami` before stopping a session that has only received
-messages or whose ID was recorded by an older installation. If it exits
-without a recorded ID, start a new session.
-
-For a manual `codex resume ID`, install the SessionStart hook with
-`herdr integration install codex` and trust that hook in Codex. A peer can then
-use the reported ID to find the mailbox of a previously recorded root. If herdr
-reports a path or has no ID yet, have the resumed Codex run `herdr.py whoami`
-**before a peer sends to it**. Otherwise the new process can get a separate
-mailbox and messages queued for the old process can remain there.
-
 ### Codex delivery
 
-`thread_unverified` means the receiving pane could be showing a subagent.
-`send` leaves the message `queued`, and `spawn` or `resume` can return
-`needs_user`. Return to `Main [default]` in the agent picker. Use the Codex
-launch command above for delivery based on the native status line.
+herdr.py submits each envelope with `codex queue --thread ROOT_UUID --message TEXT`.
+Codex starts a new turn when the root is available. You can keep editing a draft,
+viewing a subagent or answering an approval in the TUI. An embedded session may
+take about ten seconds to pick up a queued message.
 
-On a color terminal, keep `tui.status_line_use_colors = true`. A single native
-item, a title containing ` · `, a title such as `[x]`, `Review [x]` or `Agent`,
-and a wrap immediately after the separator can all be recognized when the final
-item has a distinct color. The agent label uses the navigation hint's color.
-If the colors coincide or are disabled, restore the default status items and
-colors. On monochrome terminals, use the default model and directory fields
-and `/rename` a title with ambiguous punctuation or an agent-like name.
-Enlarge a pane that hides or truncates the status. Once the main view is
-visible, run `herdr.py wait ID --delivered` to retry the queued message.
+`spawn -m` saves the task, then starts Codex with a short prompt to run
+`herdr.py whoami`. That command records `CODEX_SESSION_ID` and releases the
+first task. For a manually started pane, a session spawned without a task, or
+an older mailbox, have Codex run `herdr.py whoami` once. Until then messages
+stay in herdr's mailbox with reason `root_unknown`. After switching root
+conversations in the same pane, run it again to select the new destination.
+
+For a manual resume, herdr's trusted Codex SessionStart hook can reconnect an
+already registered root to its mailbox. Install it with
+`herdr integration install codex`. If the hook is absent or reports a rollout
+path, run `herdr.py whoami` in the resumed pane before a peer sends to it.
 
 ## Configuration
 
@@ -171,33 +155,19 @@ its `--allowedTools` and `--append-system-prompt` (see `DEFAULT_CONFIG`).
 
 ## How it works
 
-- herdr only types text into terminals. The mailbox that gives messages ids,
-  replies, and states is SQLite, in `~/.local/state/herdr-py/`, one file per
-  herdr server. `ask` waits for the reply in the mailbox, not for the agent to
-  look idle, which may be about another turn.
-- **States**: `queued` → `submitted` → `replied`; or `failed`, `uncertain`.
-  A `queued` reply with the reason `awaited` is for an `ask` or `wait` to take.
-  `submitted` means that herdr typed it, not that the agent read it. What may
-  have been typed is never typed again.
-- **Delivery** waits for a recognized input box in Claude Code and Codex. A
-  draft, shell mode, dialog or unfamiliar screen keeps a message `queued`.
-  Enter steers an active Codex turn, so herdr.py also holds messages while
-  Codex is working. There is no delivery daemon. Later `herdr.py` commands
-  retry delivery, and `wait --delivered` keeps trying. Queued messages expire
-  after a day.
-  In Codex the parser looks for the bold composer marker, dim placeholder and
-  empty-composer navigation hints. It accepts Plan mode. With the status line
-  disabled it requires `Main [default]` beside the navigation hints. Menus,
-  unknown footer labels or keybindings,
-  Vim normal/replace mode, an animation obscuring the placeholder, and a missing
-  navigation hint keep a message queued. When viewing a subagent, return to
-  `Main [default]` to receive the root's messages. An ambiguous status label
-  also holds delivery. On a monochrome terminal the default thread-name field
-  is checked against the pane title reported by herdr.
-  The screen can still change between the final read and submission. A very
-  short Codex turn can finish before herdr observes it start. In that case
-  `agent_prompt_stalled` leaves the message `uncertain`. Check the recipient
-  pane before sending another copy.
+- The SQLite mailbox stores message IDs, replies and delivery states in
+  `~/.local/state/herdr-py/`, one file per herdr server. `ask` waits for
+  a reply to the specific message.
+- A message moves from `queued` to `submitted` and then to `replied`.
+  For Codex, `submitted` and `wait --delivered` mean the CLI accepted the
+  envelope. A busy or interrupted thread can still have that envelope pending.
+  For terminal input, `submitted` means herdr typed the envelope. A waiting
+  caller can also collect a reply directly from the mailbox.
+- Claude Code delivery waits for a recognized input box. A draft, shell mode
+  or dialog keeps the message queued. Later herdr.py commands retry pending
+  delivery. Messages still in herdr's queue expire after one day. Once Codex
+  accepts an envelope, Codex owns its lifetime. If submission may have succeeded
+  before an error, herdr records `uncertain` and skips automatic retries.
 - **Who is who** is a process in a terminal, not a name: an agent that takes
   over a name or a pane doesn't get its predecessor's messages. A known session
   ID reconnects a resumed Claude Code or Codex process to its mailbox.

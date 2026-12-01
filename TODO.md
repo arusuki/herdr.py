@@ -8,13 +8,10 @@ state paths. An authenticated Codex session answered a real `herdr.py ask`
 with `herdr.py reply`. A local test model endpoint made the timing of working
 turns and approval requests reproducible in the same CLI.
 
-- [x] **Read the input box.** Captured visible ANSI screens for idle and working
-  composers, a narrow split, drafts, shell mode and dialogs. Whitespace-only
-  drafts lose the dim placeholder. A transcript prompt and a menu selection
-  have different styling from the live composer. Unknown layouts stay queued.
-  [Monochrome screens](tests/fixtures/codex-0.172.0.json), [dark terminal](tests/fixtures/codex-0.172.0-dark.json), [light terminal](tests/fixtures/codex-0.172.0-light.json)
-- [x] **Check shell mode.** Pasting a harmless `printf` probe through
-  `agent.prompt` at the `!` marker executed it and displayed its output.
+- [x] **Queue by root thread.** The CLI accepts a message while the root is
+  working, a subagent is visible, a draft is open or approval is pending.
+  The embedded receiver also picks up messages after a cold resume.
+  [Delivery and registration](README.md#codex-delivery)
 - [x] **Profile.** The built-in `codex` profile supplies the messaging protocol.
   Codex rules allow messaging and prompt for session lifecycle commands.
   [Setup](README.md#codex-cli)
@@ -35,13 +32,6 @@ turns and approval requests reproducible in the same CLI.
   spawned Codex and reported its parent. The manifest proved idle and detected
   trust, update and command approval dialogs. An initial task in a fresh
   directory stayed queued until the trust dialog was answered.
-- [x] **Delivery during work.** Enter steered the active turn in the tested CLI.
-  herdr.py queues in its mailbox while Codex works. `wait --delivered`
-  submitted the message as a separate prompt once the pane became idle.
-  With animations off, both `Working (0s • f12 to interrupt)` and
-  `Working (0s)` were recognized in a real terminal. An open subagent accepted
-  keyboard input. The peer's message stayed queued until the main view reopened.
-  [Resume and subagent probe](https://github.com/arusuki/herdr.py/actions/runs/46627786499/job/142573981726)
 - [x] **Long and multiline input.** A 90-line Unicode body reached the model in
   one prompt. A body above the inline limit arrived as an excerpt and `show`
   returned all 100 lines before the recipient replied.
@@ -56,8 +46,3 @@ With network access enabled, the mailbox still needed write access, and
 `whoami`, `send`, `ask` and `reply -f FILE` succeeded. A redirected `show`
 left the protected test file untouched.
 [Linux commands and raw output](https://github.com/arusuki/herdr.py/actions/runs/46606092162/job/142499113529)
-
-With an immediately responding local model endpoint, 11 of 12 Linux sends and
-16 of 20 macOS sends returned `uncertain` with `agent_prompt_stalled`. All 16
-macOS messages marked uncertain appeared in the model input. The mailbox keeps
-these messages from being submitted twice.

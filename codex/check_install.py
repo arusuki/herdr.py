@@ -23,10 +23,11 @@ def protected_path(path, roots, links=0):
 
 
 def check_install(installed, search_path, roots):
+    commands = ("herdr.py", "python3", "codex")
     found = {}
     for directory in search_path.split(os.pathsep):
         bindir = protected_path(Path(directory), roots)
-        for name in ("herdr.py", "python3"):
+        for name in commands:
             if name in found:
                 continue
             candidate = bindir / name
@@ -36,9 +37,9 @@ def check_install(installed, search_path, roots):
                 if name == "herdr.py" and (candidate.is_symlink() or target != installed.resolve(strict=True)):
                     raise ValueError(f"{candidate} must be the installed copy at {installed}")
                 found[name] = target
-        if len(found) == 2:
+        if len(found) == len(commands):
             break
-    for name in ("herdr.py", "python3"):
+    for name in commands:
         if name not in found:
             raise ValueError(f"{name} is missing from PATH")
     if installed.is_symlink() or installed.stat().st_nlink != 1:
