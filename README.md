@@ -107,6 +107,13 @@ Codex run `herdr.py whoami` before stopping a session that has only received
 messages or whose ID was recorded by an older installation. If it exits
 without a recorded ID, start a new session.
 
+For a manual `codex resume ID`, install the SessionStart hook with
+`herdr integration install codex` and trust that hook in Codex. A peer can then
+use the reported ID to find the mailbox of a previously recorded root. If herdr
+reports a path or has no ID yet, have the resumed Codex run `herdr.py whoami`
+**before a peer sends to it**. Otherwise the new process can get a separate
+mailbox and messages queued for the old process can remain there.
+
 ## Configuration
 
 `~/.config/herdr-py/config.toml`, all optional:
@@ -147,14 +154,17 @@ its `--allowedTools` and `--append-system-prompt` (see `DEFAULT_CONFIG`).
   empty-composer navigation hints. It accepts Plan mode and the context meter
   with the status line disabled. Menus, unknown footer labels or keybindings,
   Vim normal/replace mode, an animation obscuring the placeholder, and a missing
-  navigation hint keep a message queued.
+  navigation hint keep a message queued. When viewing a subagent, return to
+  `Main [default]` to receive the root's messages. An ambiguous status label
+  also holds delivery. On a monochrome terminal the default thread-name field
+  is checked against the pane title reported by herdr.
   The screen can still change between the final read and submission. A very
   short Codex turn can finish before herdr observes it start. In that case
   `agent_prompt_stalled` leaves the message `uncertain`. Check the recipient
   pane before sending another copy.
 - **Who is who** is a process in a terminal, not a name: an agent that takes
-  over a name or a pane doesn't get its predecessor's messages. Claude Code
-  and Codex sessions keep theirs when they are resumed.
+  over a name or a pane doesn't get its predecessor's messages. A known session
+  ID reconnects a resumed Claude Code or Codex process to its mailbox.
 - **Limits.** Mutual `ask`s are refused, and long exchanges end.
   These guard against mistakes; they aren't a security boundary: any program
   of yours can use herdr's socket, and senders can be forged.

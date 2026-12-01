@@ -894,8 +894,44 @@ class OtherAgents(Case):
 
 
 class Codex(Case):
+    def test_manual_resume_reconnects_mailbox_before_recipient_runs(self):
+        self.b.update(agent="codex", screen=CODEX_SCREENS["shell"])
+        self.run_as(self.b, "whoami", CODEX_SESSION_ID="root")
+        old, _ = self.run_as(self.a, "send", "bob", "-m", "before resume")
+        self.assertEqual(old["state"], "queued")
+        del self.h.panes[self.b["pane_id"]]
+        new = self.h.pane(kind="codex", name="bob", screen=CODEX_SCREENS["idle"])
+        new["agent_session"] = {"kind": "id", "value": "root"}
+        later, _ = self.run_as(self.a, "send", "bob", "-m", "after resume")
+        self.assertEqual(later["state"], "submitted")
+        self.assertEqual([(pane, text.splitlines()[2]) for pane, text in self.h.prompts],
+                         [(new["pane_id"], "before resume"), (new["pane_id"], "after resume")])
+        inbox, _ = self.run_as(new, "inbox", CODEX_SESSION_ID="root")
+        self.assertEqual([m["id"] for m in inbox["messages"]], [old["id"], later["id"]])
+
+    def test_unknown_report_cannot_record_or_replace_a_root(self):
+        self.b.update(agent="codex", screen=CODEX_SCREENS["idle"],
+                      agent_session={"kind": "id", "value": "unknown-thread"})
+        self.run_as(self.a, "send", "bob", "-m", "first")
+        self.assertIsNone(self.run_as(self.b, "whoami")[0]["session_id"])
+        self.run_as(self.b, "whoami", CODEX_SESSION_ID="root")
+        self.run_as(self.a, "send", "bob", "-m", "second")
+        self.assertEqual(self.run_as(self.b, "whoami")[0]["session_id"], "root")
+
+    def test_reported_id_preserves_a_live_copy_in_another_pane(self):
+        self.b.update(agent="codex", screen=CODEX_SCREENS["shell"])
+        self.run_as(self.b, "whoami", CODEX_SESSION_ID="root")
+        old, _ = self.run_as(self.a, "send", "bob", "-m", "only for bob")
+        other = self.h.pane(kind="codex", name="other", screen=CODEX_SCREENS["idle"])
+        other["agent_session"] = {"kind": "id", "value": "root"}
+        self.run_as(self.a, "send", "other", "-m", "only for other")
+        self.assertIsNone(self.run_as(other, "whoami")[0]["session_id"])
+        self.assertEqual(self.run_as(self.a, "show", old["id"])[0]["state"], "queued")
+        self.assertEqual([text.splitlines()[2] for _, text in self.h.prompts], ["only for other"])
+
     def test_turn_started_after_idle_explain(self):
-        self.b.update(agent="codex", agent_status="idle", visible_idle=True, screen=CODEX_SCREENS["working"])
+        screen = CODEX_SCREENS["working"].replace("to interrupt)", "to interrupt) · 1 background terminal running")
+        self.b.update(agent="codex", agent_status="idle", visible_idle=True, screen=screen)
         out, _ = self.run_as(self.a, "send", "bob", "-m", "later")
         self.assertEqual((out["state"], out["reason"], self.h.prompts), ("queued", "working", []))
 
@@ -1080,7 +1116,10 @@ class Box(unittest.TestCase):
         self.assertEqual(reasons.keys(), CODEX_SCREENS.keys())
         for screen, reason in reasons.items():
             with self.subTest(screen=screen):
-                self.assertEqual(herdr.codex_box_problem(CODEX_SCREENS[screen]), reason)
+                # The narrow fixture wraps and elides the title. A monochrome
+                # free-text field needs the pane's independently reported title.
+                title = "[herdr-msg md16dbf from=ae9d79052(shell) repl... | project" if screen == "narrow-after" else None
+                self.assertEqual(herdr.codex_box_problem(CODEX_SCREENS[screen], title), reason)
 
     def test_attached_codex_colors_and_modes(self):
         expected = {"idle": None, "plan": None, "nostatus": None, "draft": "draft", "working": "working",
@@ -1102,8 +1141,45 @@ class Box(unittest.TestCase):
             sample = idle.replace("\x1b[1m›", f"\x1b[{codes}m{glyph}")
             self.assertEqual(herdr.codex_box_problem(sample), expected)
         for label in ("? for shortcuts", "? for shortcuts    100% context left", "← for agents · ? for shortcuts    IDE",
-                      "? for shortcuts    Robie [explorer] · Vim: Insert · Goal paused (/goal resume)"):
+                      "? for shortcuts    Main [default] · Vim: Insert · Goal paused (/goal resume)"):
             self.assertIsNone(herdr.codex_box_problem(idle.rsplit("\n", 1)[0] + "\n  " + label))
+
+    def test_codex_activity_hint_variants(self):
+        rows = CODEX_SCREENS["working"].splitlines()
+        i = next(i for i, row in enumerate(rows) if "to interrupt" in row)
+        for status in ("Working (7s • f12 to interrupt)",
+                       "◦ Checking files (1m 02s · ctrl+c to interrupt) · hook finished",
+                       "• Working (0s • esc to interrupt) · 1 background terminal running · /ps to view · /stop to close",
+                       "Checking files \x1b[2m(1h 02m 03s)\x1b[0m",
+                       "• Working \x1b[2m(0s • esc…\x1b[0m"):
+            with self.subTest(status=status):
+                rows[i] = status
+                self.assertEqual(herdr.codex_box_problem("\n".join(rows)), "working")
+        # A time in the transcript does not by itself identify the live status widget.
+        idle = CODEX_SCREENS["idle"]
+        self.assertIsNone(herdr.codex_box_problem("• Working \x1b[2m(7s)\x1b[0m\n" + idle))
+        rows[i] = "• Read the report (7s)"
+        self.assertIsNone(herdr.codex_box_problem("\n".join(rows), "First verification turn | project"))
+
+    def test_codex_subagent_views(self):
+        path = Path(__file__).parent / "fixtures/codex-0.172.0-subagents.json"
+        screens = json.loads(path.read_text("utf-8"))
+        for name, rows in screens.items():
+            screen = "\n".join(rows)
+            with self.subTest(name=name):
+                if name.startswith("parent"):
+                    self.assertIsNone(herdr.codex_box_problem(screen))
+                else:
+                    self.assertIsNotNone(herdr.codex_box_problem(screen))
+        # A nickname sharing the secondary separator color is still a child
+        # label even if it happens to match the terminal title.
+        child = "\n".join(screens["child-view"])
+        self.assertEqual(herdr.codex_box_problem(child, "Meitner | project"), "thread_unverified")
+        idle = CODEX_SCREENS["idle"]
+        for label in ("Robie [explorer]", "Robie", "[explorer]", "Agent"):
+            rows = idle.splitlines()
+            rows[-2] += " · " + label
+            self.assertIsNotNone(herdr.codex_box_problem("\n".join(rows)))
 
     def test_codex_requires_a_live_composer_and_known_footer(self):
         idle = CODEX_SCREENS["idle"]
