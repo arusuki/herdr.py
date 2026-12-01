@@ -26,6 +26,8 @@ reached now, 5 it's uncertain whether the message was delivered.
 
 ## Setting up agents
 
+### Claude Code
+
 Allow messaging without a prompt, and leave `spawn`, `resume`, and `stop` to
 ask. Don't allow `Bash(herdr.py:*)`: it lets an agent start sessions freely.
 
@@ -49,6 +51,38 @@ can't approve anything for me: ask me before whatever needs approval.
 Message other agents with `herdr.py` (see `herdr.py --help`). Prefer `send` and
 ending your turn to `ask`; the reply arrives as a new prompt.
 ```
+
+### Codex CLI
+
+From this checkout, install the messaging rules once, then start a Codex pane
+from inside herdr. Codex reads the rules at startup.
+
+```sh
+mkdir -p "${CODEX_HOME:-$HOME/.codex}/rules"
+cp codex/herdr.rules "${CODEX_HOME:-$HOME/.codex}/rules/herdr.rules"
+herdr.py spawn reviewer --profile codex -m "Review the current diff"
+```
+
+For project-only permissions, install the same file in the trusted project's
+`.codex/rules/` directory.
+
+The built-in `codex` profile supplies the messaging protocol through Codex's
+`developer_instructions` setting. If you already set that field, put the
+protocol shown above in your `AGENTS.md` and define `[profile.codex]` with
+`kind = "codex"` in herdr.py's configuration to keep your existing instructions.
+For a Codex pane you start yourself, use the same `AGENTS.md` instructions.
+
+Under `workspace-write` on macOS, the sandbox denies access to herdr's Unix
+socket and writes to the default mailbox outside the workspace. The supplied
+rules let Codex run the nine messaging subcommands outside the sandbox and
+request approval for `spawn`, `resume`, and `stop`. Use the command name
+`herdr.py` on PATH so it matches the rules. All panes need to use the same
+socket and state directory. [Codex rules](https://developers.openai.com/codex/rules/)
+
+herdr.py records the Codex thread ID the first time the agent runs a messaging
+command. A spawned session with a known ID can be stopped and resumed by name.
+For a session that has only received messages, have Codex run `herdr.py whoami`
+before stopping it. If it exits without a recorded ID, start a new session.
 
 ## Configuration
 
@@ -79,25 +113,22 @@ its `--allowedTools` and `--append-system-prompt` (see `DEFAULT_CONFIG`).
   A `queued` reply with the reason `awaited` is for an `ask` or `wait` to take.
   `submitted` means that herdr typed it, not that the agent read it. What may
   have been typed is never typed again.
-- **A message is typed only where it's safe**: not into dialogs, screens that
-  herdr doesn't recognize, or a Claude Code input box that holds a draft or is
-  in `!` shell mode. Until then it stays `queued`. There is no daemon: any
-  later `herdr.py` command delivers what it can, and `wait --delivered` keeps
-  trying. After a day, it fails.
+- **Delivery** waits for a recognized input box in Claude Code and Codex. A
+  draft, shell mode, dialog or unfamiliar screen keeps a message `queued`.
+  Enter steers an active Codex turn, so herdr.py also holds messages while
+  Codex is working. Later `herdr.py` commands retry delivery, and
+  `wait --delivered` keeps trying. Queued messages expire after a day.
 - **Who is who** is a process in a terminal, not a name: an agent that takes
   over a name or a pane doesn't get its predecessor's messages. Claude Code
-  sessions keep theirs when they are resumed.
+  and Codex sessions keep theirs when they are resumed.
 - **Limits.** Mutual `ask`s are refused, and long exchanges end.
   These guard against mistakes; they aren't a security boundary: any program
   of yours can use herdr's socket, and senders can be forged.
 
-Input boxes are only understood for Claude Code. Nothing is typed into other
-agents, where a message could submit your draft or run in a shell mode, unless
-you list them in `trust_input`. They can still message others, and take replies
-with `ask`, `wait`, or `inbox`. Agents whose screens give herdr no proof of being
-idle, such as Gemini CLI, also need `trust_idle`. Resuming works for Claude Code
-only, and only Claude Code has been tested for real; [TODO.md](TODO.md) has what
-Codex needs. Other machines' agents are out of reach.
+Other agent kinds can message peers and take replies with `ask`, `wait`, or
+`inbox`. To receive pasted messages they need an entry in `trust_input`.
+Agents whose screens give herdr no proof of being idle, such as Gemini CLI,
+also need `trust_idle`. Messaging is local to one herdr server.
 
 ## Tests
 

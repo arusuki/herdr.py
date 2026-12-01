@@ -2,43 +2,43 @@
 
 ## Codex support
 
-Codex can use herdr.py to message others and take replies with `ask`, `wait`,
-and `inbox`. Nothing is typed into Codex unless the user lists it in
-`trust_input`, because its input box isn't read. None of this has run against a
-real Codex: the paths are only covered by the fake herdr in `tests/`.
+Verified on macOS with Codex CLI 0.172.0, herdr 0.9.5 and its bundled Codex
+manifest 2026.10.11.1. The tests used separate herdr socket, configuration and
+state paths. An authenticated Codex session answered a real `herdr.py ask`
+with `herdr.py reply`. A local test model endpoint made the timing of working
+turns and approval requests reproducible in the same CLI.
 
-Needs a machine with Codex installed and logged in. Work in an isolated herdr
-server (its own `HERDR_SOCKET_PATH`, `XDG_CONFIG_HOME`, and `XDG_STATE_HOME`).
+- [x] **Read the input box.** Captured visible ANSI screens for idle and working
+  composers, a narrow split, drafts, shell mode and dialogs. Whitespace-only
+  drafts lose the dim placeholder. A transcript prompt and a menu selection
+  have different styling from the live composer. Unknown layouts stay queued.
+  [Screen fixtures](tests/fixtures/codex-0.172.0.json)
+- [x] **Check shell mode.** Pasting a harmless `printf` probe through
+  `agent.prompt` at the `!` marker executed it and displayed its output.
+- [x] **Profile.** The built-in `codex` profile supplies the messaging protocol.
+  Codex rules allow messaging and prompt for session lifecycle commands.
+  [Setup](README.md#codex-cli)
+- [x] **Sandbox.** macOS Seatbelt denied the default socket connection and a
+  write in `~/.local/state` under `workspace-write`. Allowing the exact socket
+  in `codex sandbox` permitted the connection. The messaging rules worked for
+  the real Codex shell tool. Seatbelt returned EPERM for a living pane process
+  and its process group. An inconclusive probe keeps the actor alive.
+- [x] **Resume.** A spawned Codex recorded its own thread ID through `whoami`.
+  After `stop`, `resume` reopened that thread in a new pane. A session without a
+  recorded ID gets no resume hint.
+- [x] **Identity and readiness.** The shell tool identified itself as the
+  spawned Codex and reported its parent. The manifest proved idle and detected
+  trust, update and command approval dialogs. An initial task in a fresh
+  directory stayed queued until the trust dialog was answered.
+- [x] **Delivery during work.** Enter steered the active turn in the tested CLI.
+  herdr.py queues in its mailbox while Codex works. `wait --delivered`
+  submitted the message as a separate prompt once the pane became idle.
+- [x] **Long and multiline input.** A 90-line Unicode body reached the model in
+  one prompt. A body above the inline limit arrived as an excerpt and `show`
+  returned all 100 lines before the recipient replied.
+- [x] **Ctrl+Z and fg.** Suspending Codex put the shell in the foreground.
+  Sending to the suspended agent was refused. Bringing it back restored the
+  foreground process group.
 
-- [ ] **Read the input box.** Write `codex_box_problem(screen)` beside
-  `claude_box_problem`: tell an empty box from a draft, a placeholder, and shell
-  mode, in idle and working screens, and queue whatever it doesn't recognize.
-  Capture real ANSI screens first and keep them as test fixtures. Then drop
-  Codex from what `reads_input` refuses.
-- [ ] **Check the shell-mode danger.** Find out whether a prompt pasted while
-  the box is in `!` mode runs as a command, as it does in Claude Code.
-- [ ] **Profile.** Ship `[profile.codex]` with Codex's own means of
-  - telling the session what it may do for other agents (the equivalent of
-    `--append-system-prompt PROTOCOL`; without it, Claude refused to reply), and
-  - running the messaging commands without approval (the equivalent of
-    `--allowedTools`), but not `spawn`, `resume`, and `stop`.
-- [ ] **Sandbox.** With `workspace-write`, check whether herdr.py can connect to
-  herdr's Unix socket and write the mailbox in `~/.local/state/herdr-py`.
-  Document the settings that it needs, and name the sandbox in the error when it
-  is in the way. Check `gone()` there too: it must not take a process that the
-  sandbox hides for one that ended.
-- [ ] **Resume.** A spawned Codex records its `CODEX_THREAD_ID` as its session
-  when it first runs herdr.py. Use it with `codex resume ID`: make the resume
-  arguments depend on the kind, and drop the `claude` conditions in `resumable`
-  and `cmd_resume`. Decide what to do if it never ran herdr.py.
-- [ ] **Verify against a real Codex:**
-  - [ ] `me()`: its commands run outside the pane's foreground process group.
-    Its source uses `setsid`/`setpgid`, so they should; otherwise they are taken
-    for the user's own shell (`pgid == os.getpgrp()`).
-  - [ ] herdr's manifest proves idle (`visible_idle`), so that `trust_idle`
-    isn't needed, and recognizes trust, update, and approval dialogs.
-  - [ ] `spawn`: readiness signals, and a first start in an untrusted directory.
-  - [ ] Delivery while it works: queued by Codex, not merged into the turn's
-    input or lost.
-  - [ ] Long and multi-line messages arrive whole, as one prompt.
-  - [ ] Ctrl+Z and `fg`.
+Live sandbox checks covered macOS. Linux sandbox behavior has unit coverage
+for hidden processes and permission errors and still needs a live check.
