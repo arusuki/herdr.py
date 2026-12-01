@@ -69,6 +69,10 @@ try:
     time.sleep(.5)
     cli('pane','run',p,'codex --no-daemon resume '+rid)
     ready(p)
+    if not call('agent.get',target=p)['agent'].get('agent_session'):
+        print('fresh pane initially has no session report; running a text-only turn to activate SessionStart, no herdr.py command',flush=True)
+        prompt('SessionStart timing check. Reply OK.',p)
+        until(lambda:'SessionStart timing check.' in screen(p));time.sleep(2);ready(p)
     try:until(lambda:(call('agent.get',target=p)['agent'].get('agent_session') or {}).get('value')==rid)
     except TimeoutError:
         print('screen',screen(p)[-900:],'agent',call('agent.get',target=p)['agent'],flush=True);raise
