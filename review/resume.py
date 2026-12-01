@@ -63,6 +63,10 @@ try:
     prompt('/quit',p)
     until(lambda:call('pane.process_info',pane_id=p)['process_info']['shell_pid']==call('pane.process_info',pane_id=p)['process_info']['foreground_process_group_id'])
     print('before resume',messages(),flush=True)
+    old_pane=p
+    p=call('tab.create',workspace_id='w1',cwd=str(project),focus=False)['root_pane']['pane_id']
+    print('old pane',old_pane,'fresh pane for manual resume',p,flush=True)
+    time.sleep(.5)
     cli('pane','run',p,'codex --no-daemon resume '+rid)
     ready(p)
     try:until(lambda:(call('agent.get',target=p)['agent'].get('agent_session') or {}).get('value')==rid)
