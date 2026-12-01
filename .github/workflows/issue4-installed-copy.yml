@@ -1,0 +1,30 @@
+name: Verify the protected Codex install on Linux
+on:
+  push:
+    branches: [ci/issue4-installed-copy]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9e6af3bfa5f73e02ce30f2676d142cbf7ecf3151
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Codex CLI
+        run: |
+          npm install --prefix "$RUNNER_TEMP/codex" @openai/codex@0.172.0
+          echo "$RUNNER_TEMP/codex/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Run the full suite with the real Codex shell tool
+        env:
+          HERDR_TEST_CODEX: codex
+        run: |
+          git rev-parse HEAD
+          uname -srm
+          codex --version
+          python3 -m unittest discover -s tests -v
