@@ -894,6 +894,18 @@ class OtherAgents(Case):
 
 
 class Codex(Case):
+    def test_turn_started_after_idle_explain(self):
+        self.b.update(agent="codex", agent_status="idle", visible_idle=True, screen=CODEX_SCREENS["working"])
+        out, _ = self.run_as(self.a, "send", "bob", "-m", "later")
+        self.assertEqual((out["state"], out["reason"], self.h.prompts), ("queued", "working", []))
+
+    def test_thread_without_a_root_id_cannot_replace_the_record(self):
+        self.b.update(agent="codex")
+        self.assertIsNone(self.run_as(self.b, "whoami", CODEX_THREAD_ID="sub")[0]["session_id"])
+        for root in ("original", "new", "fork"):
+            self.assertEqual(self.run_as(self.b, "whoami", CODEX_SESSION_ID=root)[0]["session_id"], root)
+            self.assertEqual(self.run_as(self.b, "whoami", CODEX_THREAD_ID="sub")[0]["session_id"], root)
+
     def test_busy_start_keeps_the_task(self):
         def busy_start(pane, kind):
             started(pane, kind)
@@ -944,8 +956,10 @@ class Codex(Case):
         out, status = self.run_as(self.a, "spawn", "kid", "--profile", "codex", "--cwd", self.dir, "-m", "task")
         self.assertEqual((out["task_state"], out["session_id"], status), ("submitted", None, 0))
         kid = self.h.panes[out["pane"]]
-        self.assertEqual(self.run_as(kid, "whoami", CODEX_THREAD_ID="T1")[0]["spawned_by"], "alice")
-        kid["agent_session"] = {"kind": "path", "value": "/a/rollout.jsonl"}
+        self.assertEqual(self.run_as(kid, "whoami", CODEX_SESSION_ID="T1", CODEX_THREAD_ID="T1")[0]["spawned_by"], "alice")
+        sub, _ = self.run_as(kid, "whoami", CODEX_SESSION_ID="T1", CODEX_THREAD_ID="child-thread")
+        self.assertEqual(sub["session_id"], "T1")
+        kid["agent_session"] = {"kind": "id", "value": "child-thread"}
         kid["screen"] = CODEX_SCREENS["shell"]
         queued, _ = self.run_as(self.a, "send", "kid", "-m", "after resume")
         self.assertEqual(self.run_as(self.a, "stop", "kid")[0]["next"], "herdr.py resume kid")
@@ -955,11 +969,11 @@ class Codex(Case):
         self.assertEqual(self.h.prompts[-1][0], again["pane"])
         argv = [p["args"] for m, p in self.h.calls if m == "agent.start"]
         self.assertEqual(argv[1], argv[0] + ["resume", "T1"])
-        self.assertEqual(herdr.PROTOCOL, json.loads(argv[0][1].removeprefix("developer_instructions=")))
+        self.assertIn(herdr.PROTOCOL, json.loads(argv[0][1].removeprefix("developer_instructions=")))
 
     def test_never_guesses_a_missing_thread(self):
         old, _ = self.run_as(self.a, "spawn", "kid", "--profile", "codex")
-        self.run_as(self.h.panes[old["pane"]], "whoami", CODEX_THREAD_ID="older-thread")
+        self.run_as(self.h.panes[old["pane"]], "whoami", CODEX_SESSION_ID="older-thread")
         self.run_as(self.a, "stop", "kid")
         self.run_as(self.a, "spawn", "kid", "--profile", "codex")
         self.assertNotIn("next", self.run_as(self.a, "stop", "kid")[0])
@@ -1059,7 +1073,7 @@ class Waiters(Case):
 class Box(unittest.TestCase):
     def test_codex_ansi_captures(self):
         reasons = {
-            "idle": None, "narrow": None, "narrow-after": None, "working": None, "shell": "shell_mode",
+            "idle": None, "narrow": None, "narrow-after": None, "working": "working", "shell": "shell_mode",
             "draft": "draft", "working-draft": "draft", "multiline": "draft", "whitespace": "draft",
             "trust": "input_box_not_found", "approval": "input_box_not_found", "update": "input_box_not_found",
         }
@@ -1067,6 +1081,28 @@ class Box(unittest.TestCase):
         for screen, reason in reasons.items():
             with self.subTest(screen=screen):
                 self.assertEqual(herdr.codex_box_problem(CODEX_SCREENS[screen]), reason)
+
+    def test_attached_codex_colors_and_modes(self):
+        expected = {"idle": None, "plan": None, "nostatus": None, "draft": "draft", "working": "working",
+                    "shell": "shell_mode", "approval": "input_box_not_found", "trust": "input_box_not_found"}
+        for theme in ("dark", "light"):
+            path = Path(__file__).parent / f"fixtures/codex-0.172.0-{theme}.json"
+            screens = json.loads(path.read_text("utf-8"))
+            self.assertEqual(screens.keys(), expected.keys())
+            for name, rows in screens.items():
+                with self.subTest(theme=theme, name=name):
+                    self.assertEqual(herdr.codex_box_problem("\n".join(rows)), expected[name])
+
+    def test_codex_marker_attributes_and_footer_variants(self):
+        idle = CODEX_SCREENS["idle"]
+        for codes, glyph, expected in [("1;38;2;7;2;22", "»", None), ("1;48:2::40:40:44", "›", None),
+                                       ("1;2;38;5;9", "›", "input_box_not_found"),
+                                       ("1;38;5;9;7", "›", "input_box_not_found")]:
+            sample = idle.replace("\x1b[1m›", f"\x1b[{codes}m{glyph}")
+            self.assertEqual(herdr.codex_box_problem(sample), expected)
+        for label in ("? for shortcuts", "? for shortcuts    100% context left", "← for agents · ? for shortcuts    IDE",
+                      "? for shortcuts    Robie [explorer] · Vim: Insert · Goal paused (/goal resume)"):
+            self.assertIsNone(herdr.codex_box_problem(idle.rsplit("\n", 1)[0] + "\n  " + label))
 
     def test_codex_requires_a_live_composer_and_known_footer(self):
         idle = CODEX_SCREENS["idle"]

@@ -23,6 +23,8 @@ jobs:
           chmod 755 "$RUNNER_TEMP/bin/herdr"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           echo "$RUNNER_TEMP/tools/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Run regression suite
+        run: python3 -m unittest discover tests
       - name: Run in temporary Codex and herdr homes
         run: |
           export REPO="$PWD" LAB="$HOME/herdr-review" THEME=dark PORT=19681

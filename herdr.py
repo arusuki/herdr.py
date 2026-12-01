@@ -111,7 +111,7 @@ def socket_path(env):
 
 
 def sandbox_hint(env, error):
-    if not (env.get("CODEX_SANDBOX") or env.get("CODEX_THREAD_ID")):
+    if not (env.get("CODEX_SANDBOX") or env.get("CODEX_SESSION_ID") or env.get("CODEX_THREAD_ID")):
         return ""
     denied = isinstance(error, PermissionError) or getattr(error, "errno", None) == errno.EROFS
     sqlite_code = getattr(error, "sqlite_errorcode", 0) & 0xff
@@ -263,7 +263,7 @@ def claude_box_problem(screen):
 CODEX_NAV = re.compile(r"  (?:← +for agents(?: · \? +for shortcuts)?|\? +for shortcuts)")
 CODEX_INDICATOR = re.compile(
     r"Plan mode(?: \((?:shift\+tab|⇧tab) to cycle\))?|(?:100|[1-9]?\d)% context left|IDE(?: context)?"
-    r"|Vim: Insert|⚠ \d+ warnings?(?: · f2 +to view)?"
+    r"|[\w-]+ \[[\w-]+\]|Vim: Insert|⚠ \d+ warnings?(?: · f2 +to view)?"
     r"|(?:Pursuing goal|Goal achieved|Goal unmet)(?: \([^()]+\))?"
     r"|Goal abandoned|Goal (?:paused|stalled|hit usage limits) \(/goal resume\)"
 )

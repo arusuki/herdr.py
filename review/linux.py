@@ -50,12 +50,25 @@ def setup_trust():
     until(lambda:'Trust this folder?' in screen());print('trust',call('agent.get',target=pane)['agent']['agent_status'])
     key('enter');until(lambda:'Ask Codex to do anything' in screen())
 def sandbox():
-    run_tool('herdr.py whoami',pane)
+    out=run_tool('herdr.py whoami',pane);assert 'Codex sandbox' in out
+    roots='sandbox_workspace_write.writable_roots='+json.dumps([str(root/'state')])
+    spane=fresh('socket-only',['-c',roots])
+    denied=run_tool('herdr.py whoami',spane);assert 'Codex sandbox' in denied
+    # Passive permission checks compare the old checkout location and the protected copy.
+    shutil.copy2(src/'herdr.py',project/'herdr.py')
+    code="import os;from pathlib import Path;"+f"paths=[Path('herdr.py'),Path('{root}/bin/herdr.py')];"+ "print([(p.is_symlink(),os.access(p,os.W_OK)) for p in paths])"
+    print('checkout / installed copy',run_tool('python3 -c "'+code+'"',spane))
+
     p=fresh('network',['-c','sandbox_workspace_write.network_access=true'])
     run_tool('herdr.py whoami',p)
     info=call('pane.process_info',pane_id=p)['process_info']
     cmd="python3 -c \"import sys; sys.path.insert(0, '"+str(root/'bin')+"'); import herdr; print('gone',herdr.gone("+str(info['foreground_process_group_id'])+","+str(info['shell_pid'])+"))\""
-    run_tool(cmd,p)
+    proc_paths=[f"/proc/{info[k]}" for k in ('shell_pid','foreground_process_group_id')]
+    code='import os;print([os.path.exists(p) for p in '+repr(proc_paths)+'])'
+    run_tool('python3 -c "'+code+'"',p)
+    hidden=run_tool(cmd,p);assert 'gone False' in hidden
+    network_state=fresh('network-state',['-c','sandbox_workspace_write.network_access=true','-c',roots])
+    run_tool('herdr.py whoami',network_state)
 def install():
     rules=root/'home/.codex/rules';rules.mkdir()
     shutil.copy2(src/'codex/herdr.rules',rules/'herdr.rules')
@@ -91,6 +104,11 @@ def quote_checks(mid):
         print('execpolicy wrapper',repr(cmd),policy.stdout.strip(),flush=True)
         run_tool(cmd,receiver)
     print('workspace redirected output:',(project/'workspace-output.txt').read_text()[:550],flush=True)
+    # Standard redirection in the corrected configuration. The runner owns this disposable control.
+    sentinel=root/'redirection-control';sentinel.write_text('unchanged')
+    output=run_tool('herdr.py show '+mid+' > '+str(sentinel),receiver)
+    print('protected control contents:',sentinel.read_text(),flush=True)
+    assert sentinel.read_text()=='unchanged' and ('Read-only file system' in output or 'Permission denied' in output)
 def lifecycle():
     p=receiver
     key('ctrl+z',p);time.sleep(.5)
@@ -130,16 +148,27 @@ def identity(p):
 def switches(p):
     original=record(p)
     if (root/'expected-root').exists():assert original==(root/'expected-root').read_text()
-    ready(p);prompt('/new',p);time.sleep(1.5);new=record(p);assert new!=original
-    ready(p);prompt('/fork',p);time.sleep(2);fork=record(p);assert fork!=new
+    ready(p);prompt('/rename ReviewRoot',p);time.sleep(.8)
+    ready(p);prompt('/new',p);until(lambda:'Use current Git worktree' in screen(p));key('enter',p);time.sleep(.7)
+    new=record(p);assert new!=original
+    ready(p);prompt('/fork',p);until(lambda:'Use current Git worktree' in screen(p));key('enter',p);time.sleep(.7)
+    fork=record(p);assert fork!=new
     ready(p);key('left',p);time.sleep(.7)
     print('agent picker:',screen(p).strip()[:2200],flush=True)
     # Select the next existing thread in the command center.
-    key('down',p);key('enter',p);time.sleep(1)
+    for _ in range(18):
+        rows=[x.split('│')[0] for x in screen(p).splitlines()]
+        at=next((i for i,x in enumerate(rows) if '›' in x),None)
+        goal=next((i for i,x in enumerate(rows) if 'ReviewRoot' in x),None)
+        if at is None or goal is None:raise ValueError('root row missing: '+str(rows[:15]))
+        if at==goal:break
+        key('down' if at<goal else 'up',p);time.sleep(.15)
+    key('enter',p);time.sleep(1)
+    if 'Use current Git worktree' in screen(p):key('enter',p);time.sleep(.5)
     print('after picker:',screen(p).strip()[-1400:],flush=True)
     picked=record(p)
     print('original/new/fork/picked',original,new,fork,picked,flush=True)
-    assert picked!=fork
+    assert picked==original
 
 try:
     setup()
@@ -153,8 +182,8 @@ try:
     if mid:check('shell syntax in the project workspace',lambda:quote_checks(mid))
     check('root and subagent',lambda:identity(receiver))
     resumed=check('suspend and resume',lifecycle)
-    if resumed:check('new, fork, agent picker',lambda:switches(resumed))
     if resumed:check('short turns',lambda:short(resumed))
+    if resumed:check('new, fork, agent picker',lambda:switches(resumed))
     check('untrusted project',untrusted)
 finally:
     stop()
