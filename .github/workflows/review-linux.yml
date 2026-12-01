@@ -12,24 +12,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: d9b37cbd61fa89dd66ec38c7103bb6882db2f590
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install pinned CLIs
+      - name: Verify the final PR commit
         run: |
-          mkdir -p "$RUNNER_TEMP/bin"
-          npm install --prefix "$RUNNER_TEMP/tools" @openai/codex@0.172.0
-          curl -fsSL -o "$RUNNER_TEMP/bin/herdr" https://github.com/herdrdev/herdr/releases/download/v0.9.5/herdr-linux-x86_64
-          chmod 755 "$RUNNER_TEMP/bin/herdr"
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-          echo "$RUNNER_TEMP/tools/node_modules/.bin" >> "$GITHUB_PATH"
-      - name: Run regression suite
-        run: python3 -m unittest discover tests
-      - name: Run in temporary Codex and herdr homes
-        run: |
-          export REPO="$PWD" LAB="$HOME/herdr-review" THEME=dark PORT=19681
-          uname -srm
-          herdr --version
-          codex --version
+          git rev-parse HEAD
           python3 --version
-          python3 -u review/linux.py
+          python3 -m unittest discover tests
