@@ -4,7 +4,9 @@ Lets coding agents in [herdr](https://herdr.dev) panes message each other and
 start sessions. One file, Python 3.11+, no dependencies, Linux and macOS.
 
 ```sh
-ln -s "$PWD/herdr.py" ~/.local/bin/herdr.py    # where herdr's panes find it
+mkdir -p "$HOME/.local/bin"
+installed=$(mktemp "$HOME/.local/bin/.herdr.XXXXXX")
+install -m 755 herdr.py "$installed" && mv -f "$installed" "$HOME/.local/bin/herdr.py"
 ```
 
 ```text
@@ -54,17 +56,32 @@ ending your turn to `ask`; the reply arrives as a new prompt.
 
 ### Codex CLI
 
-From this checkout, install the messaging rules once, then start a Codex pane
-from inside herdr. Codex reads the rules at startup.
+Messaging rules can run the installed program outside the Codex sandbox. Use
+the copy installed above. Keep the script, its directory, the rules, the Python
+interpreter and its lookup path outside every agent-writable root. Put trusted
+bin directories first on PATH.
+Replacing the directory entry also replaces a symlink left by an older install.
+The script uses Python isolated mode to keep workspace modules and user Python
+paths out of its imports.
+
+From this checkout, install the rules before starting Codex.
 
 ```sh
 mkdir -p "${CODEX_HOME:-$HOME/.codex}/rules"
 cp codex/herdr.rules "${CODEX_HOME:-$HOME/.codex}/rules/herdr.rules"
+```
+
+Then, in a herdr pane in the project to review, check that the installed copy
+resolves first and start the session.
+
+```sh
+command -v herdr.py  # should print the protected installation path
+command -v python3   # should resolve to a trusted interpreter
 herdr.py spawn reviewer --profile codex -m "Review the current diff"
 ```
 
-For project-only permissions, install the same file in the trusted project's
-`.codex/rules/` directory.
+For project-only permissions, use the trusted project's `.codex/rules/`
+directory when Codex protects that directory from agent writes.
 
 The built-in `codex` profile supplies the messaging protocol through Codex's
 `developer_instructions` setting. If you already set that field, put the
@@ -72,17 +89,23 @@ protocol shown above in your `AGENTS.md` and define `[profile.codex]` with
 `kind = "codex"` in herdr.py's configuration to keep your existing instructions.
 For a Codex pane you start yourself, use the same `AGENTS.md` instructions.
 
-Under `workspace-write` on macOS, the sandbox denies access to herdr's Unix
-socket and writes to the default mailbox outside the workspace. The supplied
+With `workspace-write`, both macOS and Linux can deny writes to the mailbox
+outside the workspace and connections to herdr's Unix socket. The supplied
 rules let Codex run the nine messaging subcommands outside the sandbox and
 request approval for `spawn`, `resume`, and `stop`. Use the command name
 `herdr.py` on PATH so it matches the rules. All panes need to use the same
 socket and state directory. [Codex rules](https://developers.openai.com/codex/rules/)
 
-herdr.py records the Codex thread ID the first time the agent runs a messaging
-command. A spawned session with a known ID can be stopped and resumed by name.
-For a session that has only received messages, have Codex run `herdr.py whoami`
-before stopping it. If it exits without a recorded ID, start a new session.
+Use `-f FILE` with a simple workspace filename for long replies or text that
+needs shell quoting. This keeps the command itself a literal match for the rule.
+
+herdr.py records the root ID from `CODEX_SESSION_ID` when Codex runs a messaging
+command. A subagent shares that root. After switching root conversations in the
+pane, run `herdr.py whoami` there to update which conversation will be resumed.
+A spawned session with a known ID can be stopped and resumed by name. Have
+Codex run `herdr.py whoami` before stopping a session that has only received
+messages or whose ID was recorded by an older installation. If it exits
+without a recorded ID, start a new session.
 
 ## Configuration
 
@@ -93,6 +116,7 @@ max_children = 4        # living sessions that one agent may have spawned
 max_depth = 1           # 1: sessions that were spawned can't spawn
 max_hops = 8            # replies to replies, before the user must step in
 trust_idle = []         # agent kinds whose idle state needs no visible proof
+# A message sent blindly can submit your draft or run as a shell command.
 trust_input = []        # agent kinds to type into without seeing their input box
 
 [profile.fast]          # spawn --profile fast; agents can't pass arguments
@@ -116,8 +140,18 @@ its `--allowedTools` and `--append-system-prompt` (see `DEFAULT_CONFIG`).
 - **Delivery** waits for a recognized input box in Claude Code and Codex. A
   draft, shell mode, dialog or unfamiliar screen keeps a message `queued`.
   Enter steers an active Codex turn, so herdr.py also holds messages while
-  Codex is working. Later `herdr.py` commands retry delivery, and
-  `wait --delivered` keeps trying. Queued messages expire after a day.
+  Codex is working. There is no delivery daemon. Later `herdr.py` commands
+  retry delivery, and `wait --delivered` keeps trying. Queued messages expire
+  after a day.
+  In Codex the parser looks for the bold composer marker, dim placeholder and
+  empty-composer navigation hints. It accepts Plan mode and the context meter
+  with the status line disabled. Menus, unknown footer labels or keybindings,
+  Vim normal/replace mode, an animation obscuring the placeholder, and a missing
+  navigation hint keep a message queued.
+  The screen can still change between the final read and submission. A very
+  short Codex turn can finish before herdr observes it start. In that case
+  `agent_prompt_stalled` leaves the message `uncertain`. Check the recipient
+  pane before sending another copy.
 - **Who is who** is a process in a terminal, not a name: an agent that takes
   over a name or a pane doesn't get its predecessor's messages. Claude Code
   and Codex sessions keep theirs when they are resumed.
