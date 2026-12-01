@@ -28,6 +28,9 @@ turns and approval requests reproducible in the same CLI.
   recorded ID gets no resume hint. On Linux a real subagent reported the same
   root ID as the parent. After `/new` and `/fork`, `whoami` recorded the new
   roots. Reopening the original thread through the agent picker restored its ID.
+  With herdr's Codex integration installed, a peer sent immediately after a
+  manual `codex resume ID`. The SessionStart report reconnected the original
+  mailbox and both the previously queued and newly sent prompts reached Codex.
 - [x] **Identity and readiness.** The shell tool identified itself as the
   spawned Codex and reported its parent. The manifest proved idle and detected
   trust, update and command approval dialogs. An initial task in a fresh
@@ -35,6 +38,10 @@ turns and approval requests reproducible in the same CLI.
 - [x] **Delivery during work.** Enter steered the active turn in the tested CLI.
   herdr.py queues in its mailbox while Codex works. `wait --delivered`
   submitted the message as a separate prompt once the pane became idle.
+  With animations off, both `Working (0s • f12 to interrupt)` and
+  `Working (0s)` were recognized in a real terminal. An open subagent accepted
+  keyboard input. The peer's message stayed queued until the main view reopened.
+  [Resume and subagent probe](https://github.com/arusuki/herdr.py/actions/runs/46627786499/job/142573981726)
 - [x] **Long and multiline input.** A 90-line Unicode body reached the model in
   one prompt. A body above the inline limit arrived as an excerpt and `show`
   returned all 100 lines before the recipient replied.
